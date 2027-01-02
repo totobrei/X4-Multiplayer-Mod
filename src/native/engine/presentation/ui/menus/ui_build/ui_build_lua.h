@@ -61,7 +61,7 @@ static int lua_ui_build(lua_State *L) {
 
 /* ---- Batches: add, flush, parts, steps ---- */
 
-/* gate.ui_build_add(id, hex[, scoped[, sale]]): a Lua record in this client's batch.
+/* gate.ui_build_add(id, hex[, scoped[, sale]]): a Lua record, the replay codec's bytes, into this client's batch.
  * sale: the local yard and quoted hull IDs as 64-bit words. They are never appended to the record.
  * scoped 1: made inside a station construction scope, with its budget, plot and builder fee.
  * 1, or 0 and why. */
@@ -81,6 +81,7 @@ static int lua_ui_build_add(lua_State *L) {
         uibuild_note(id == 1   ? "TransferPlayerMoneyTo"
                      : id == 2 ? "TransferMoneyToPlayer"
                      : id == 3 ? "SetComponentName"
+                     : id == 5 ? "InstallShipMod"
                                : "SignalObject",
                      why);
     }
@@ -128,10 +129,25 @@ static int lua_ui_build_part(lua_State *L) {
     p_lua_pushlstring(L, why, strlen(why));
     return 2;
 }
-/* gate.ui_build_step(slot, tick): the next record of the slot's whole batch. The answers:
- *   'ran', what             a claimed call ran or was skipped
+/* gate.ui_build_step(slot, tick[, review]): the next record of the slot's whole batch. The answers:
+ *   'ran', what[, ship]     a claimed call ran or was skipped. An issued SellPlayerShip also returns
+ *                           its resolved local hull as uint64_t bytes for the payment checks.
+ *   'crew', id1,id2,out1,out2   byte strings of uint64_t values for the menu's roster check.
+ *   'claim', ship,target       two uint64_t byte strings, before sending a marine.
+ *   'captain', entity,ship,seed,target   four uint64_t byte strings before assigning a captain.
+ *                           Repeat immediately with 1 to commit or a negative reason to skip.
  *   'lua', id, hex, scope   the Lua core runs it, inside gate.ui_trade_scope(slot) when scope is 1,
- *                           then calls gate.ui_build_lua_done. For id 2 a fifth result flags a checked sale.
+ *                           then calls gate.ui_build_lua_done. Transfers (id 1, 2) also return a
+ *                           fifth number indicating a linked ship purchase or sale. A paid refit
+ *                           or shared sale adds its local ship IDs as uint64_t bytes in result six.
+ *                           A payment immediately followed by the repair signal returns link 2
+ *                           and that signal's encoded payload. For a paid task immediately
+ *                           after it, result seven holds the yard, ship and marked amount.
+ *                           A shared plot purchase returns
+ *                           link 3 and the station, size and offset of PayBuildPlotSize.
+ *                           The chassis check (id 5) adds the local ship (8 bytes), ware
+ *                           and debit hex (empty when free) before any dismantling.
+ *                           No following record is consumed early.
  *   'done', what            the batch is through
  *   nil, why                stopped */
 static int lua_ui_build_step(lua_State *L) {
@@ -142,15 +158,95 @@ static int lua_ui_build_step(lua_State *L) {
     const char *why = "ui_build_step";
     static char hex[2 * UIBUILD_BATCH_MAX + 1];
     int r = -1, scope = 0;
+    uint64_t crew[6] = {0};
     if (accept_ui() && uibuild_armed && InterlockedCompareExchange(&uirep_replaying, 0, 0) &&
         isfinite(slot) && floor(slot) == slot && slot >= 1 && slot <= PILOT_SLOTS && isfinite(tick) &&
         tick >= 1) {
-        r = uibuild_step((unsigned)slot, (uint64_t)tick, what, sizeof(what), &lua, &payload, &length, &why,
-                         &scope);
+        const double answer = p_lua_tonumber(L, 3);
+        const int review =
+                isfinite(answer) && answer >= -3 && answer <= 1 && floor(answer) == answer ? (int)answer : -3;
+        r = uibuild_step_reviewed((unsigned)slot, (uint64_t)tick, what, sizeof(what), &lua, &payload, &length,
+                                  &why, &scope, review, crew);
+    }
+    uint64_t ships[UIBUILD_RECORDS_CAP];
+    unsigned count = 0;
+    if (r == 2 && lua == 2 && !uibuild_factions && !strcmp(what, "sale") &&
+        !uibuild_sale_targets(&uibuild_rx_slot[(unsigned)slot - 1], (unsigned)slot, ships, &count)) {
+        uibuild_rx_slot[(unsigned)slot - 1].state = UIBUILD_RX_IDLE;
+        why = "ui_build_record";
+        r = -1;
+    }
+    if (r == 2 && lua == 1 && !strcmp(what, "purchase") &&
+        !uibuild_refit_targets(&uibuild_rx_slot[(unsigned)slot - 1], ships, &count, &why)) {
+        uibuild_rx_slot[(unsigned)slot - 1].state = UIBUILD_RX_IDLE;
+        r = -1;
+    }
+    unsigned char plot[32];
+    const int licence = r == 2 && lua == 1 && !strcmp(what, "licence");
+    if (licence && !uibuild_licence_target(&uibuild_rx_slot[(unsigned)slot - 1], plot, &why)) {
+        uibuild_rx_slot[(unsigned)slot - 1].state = UIBUILD_RX_IDLE;
+        r = -1;
+    }
+    /* A repair's debit and SignalObject are consecutive Lua records. Only
+     * inspect the validated payload, without advancing the batch or moving
+     * any payment to a different step. Both must fit the Lua call buffer. */
+    const unsigned char *signal = NULL;
+    unsigned signal_length = 0;
+    uint64_t repair_quote[3] = {0};
+    int mixed = 0;
+    if (r == 2) {
+        uibuild_rx *x = &uibuild_rx_slot[(unsigned)slot - 1];
+        if (lua == 1 && x->record + 1 < x->records && x->buf[x->at] == 'L' && x->buf[x->at + 1] == 4) {
+            const unsigned char *h = x->buf + x->at;
+            const unsigned head = uibuild_record_head();
+            for (unsigned i = 0; i + 3 < head; ++i) {
+                signal_length |= (unsigned)h[3 + i] << (8 * i);
+            }
+            signal = h + head;
+            if (!uibuild_factions) {
+                mixed = uibuild_repair_quote(x, signal + signal_length, repair_quote, &why);
+                if (mixed < 0) {
+                    x->state = UIBUILD_RX_IDLE;
+                    r = -1;
+                }
+            }
+        }
+        if (length > UIBUILD_BATCH_MAX || signal_length > UIBUILD_BATCH_MAX) {
+            why = "ui_build_record";
+            x->state = UIBUILD_RX_IDLE;
+            r = -1;
+        }
+    }
+    if (r == 5) {
+        p_lua_pushlstring(L, "captain", 7);
+        for (int i = 0; i < 4; ++i) {
+            p_lua_pushlstring(L, (const char *)&crew[i], 8);
+        }
+        return 5;
+    }
+    if (r == 4) {
+        p_lua_pushlstring(L, "claim", 5);
+        p_lua_pushlstring(L, (const char *)&crew[0], 8);
+        p_lua_pushlstring(L, (const char *)&crew[1], 8);
+        return 3;
+    }
+    if (r == 3) {
+        p_lua_pushlstring(L, "crew", 4);
+        p_lua_pushlstring(L, (const char *)&crew[0], 8);
+        p_lua_pushlstring(L, (const char *)&crew[1], 8);
+        for (int i = 2; i < 6; i += 2) {
+            const size_t count = (size_t)crew[i + 1];
+            p_lua_pushlstring(L, count ? (const char *)(uintptr_t)crew[i] : "", count * 8);
+        }
+        return 5;
     }
     if (r == 1) {
         p_lua_pushlstring(L, "ran", 3);
         p_lua_pushlstring(L, what, strlen(what));
+        if (!strcmp(what, "SellPlayerShip") && uibuild_sales()->tick == (uint64_t)tick && uibuild_sales()->count) {
+            p_lua_pushlstring(L, (const char *)&uibuild_sales()->ships[uibuild_sales()->count - 1], 8);
+            return 3;
+        }
         return 2;
     }
     if (r == 2) {
@@ -159,8 +255,51 @@ static int lua_ui_build_step(lua_State *L) {
         p_lua_pushnumber(L, lua);
         p_lua_pushlstring(L, hex, 2 * length);
         p_lua_pushnumber(L, scope);
-        if (lua == 2) {
-            p_lua_pushnumber(L, uibuild_sales()->end[(unsigned)slot - 1] != 0);
+        if (lua == 5) {
+            const uibuild_workbench *order = &uibuild_workbenches[(unsigned)slot - 1];
+            p_lua_pushlstring(L, (const char *)&order->component, 8);
+            p_lua_pushlstring(L, (const char *)order->ware, order->ware_length);
+            if (order->payment_length) {
+                pilot_hex(order->payment, order->payment_length, hex);
+            }
+            p_lua_pushlstring(L, hex, 2 * order->payment_length);
+            if (order->shield) {
+                const char *action = order->last == 1 ? "shield_remove" : "shield";
+                p_lua_pushlstring(L, action, strlen(action));
+                return 8;
+            }
+            if (order->last == 1) {
+                p_lua_pushlstring(L, "weapon_remove", 13);
+                return 8;
+            }
+            if (order->weapon) {
+                /* Inferred from both native calls, independent of the Lua offer. */
+                p_lua_pushlstring(L, "weapon", 6);
+                return 8;
+            }
+            return 7;
+        }
+        if (lua == 1 || lua == 2) {
+            if (licence) {
+                p_lua_pushnumber(L, 3);
+                p_lua_pushlstring(L, (const char *)plot, sizeof(plot));
+                return 6;
+            }
+            if (signal) {
+                pilot_hex(signal, signal_length, hex);
+                p_lua_pushnumber(L, 2);
+                p_lua_pushlstring(L, hex, 2 * signal_length);
+                if (mixed) {
+                    p_lua_pushlstring(L, (const char *)repair_quote, sizeof(repair_quote));
+                    return 7;
+                }
+                return 6;
+            }
+            p_lua_pushnumber(L, !strcmp(what, lua == 1 ? "purchase" : "sale"));
+            if (count) {
+                p_lua_pushlstring(L, (const char *)ships, count * sizeof(*ships));
+                return 6;
+            }
             return 5;
         }
         return 4;

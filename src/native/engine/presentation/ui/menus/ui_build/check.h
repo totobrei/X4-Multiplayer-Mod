@@ -34,6 +34,10 @@ static int uibuild_batch_ok(uibuild_rx *x, const char **why) {
                 *why = "ui_build_lua";
                 return 0;
             }
+            if (id == 5 && (uibuild_factions || flags || record || !length)) {
+                *why = "ui_build_record";
+                return 0;
+            }
         } else if (kind == UIBUILD_KIND_PLOT) {
             if (id || !(uirep_families & UIREP_FAMILY_BUILD)) {
                 *why = "ui_build_claim";
@@ -66,7 +70,8 @@ static int uibuild_batch_ok(uibuild_rx *x, const char **why) {
             uint64_t a[UIBUILD_ARGS] = {0};
             uint32_t bits = 0;
             int gone = 0;
-            if (uibuild_decode(&uibuild_claims[id], &r, record, a, &bits, &gone) < 0 || r.at != length) {
+            if (uibuild_decode(&uibuild_claims[id], &r, record, a, &bits, &gone, NULL) < 0 ||
+                r.at != length) {
                 *why = "ui_build_record";
                 return 0;
             }

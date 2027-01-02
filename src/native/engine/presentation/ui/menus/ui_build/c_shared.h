@@ -186,9 +186,13 @@ static int uibuild_claim_crew(const uibuild_claim *c) {
 }
 /* The Lua records' families (K.LUA order): TransferPlayerMoneyTo, TransferMoneyToPlayer (inside a build
  * commit scope), SetComponentName (assets), SignalObject 'repairs_initiate' (inside the ship configuration's
- * scope). */
-static const unsigned uibuild_lua_family[UIBUILD_LUA_MAX + 1] = {0, UIREP_FAMILY_BUILD, UIREP_FAMILY_BUILD,
-                                                                 UIREP_FAMILY_ASSETS, UIREP_FAMILY_BUILD};
+ * scope), followed by the shared company's chassis modification check. */
+static const unsigned uibuild_lua_family[UIBUILD_LUA_MAX + 1] = {0,
+                                                                 UIREP_FAMILY_BUILD,
+                                                                 UIREP_FAMILY_BUILD,
+                                                                 UIREP_FAMILY_ASSETS,
+                                                                 UIREP_FAMILY_BUILD,
+                                                                 UIREP_FAMILY_ASSETS};
 
 /* ---- The pins ---- */
 

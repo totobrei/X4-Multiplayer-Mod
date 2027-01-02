@@ -24,11 +24,13 @@ pub struct Marks {
     pub float_bits: Option<u32>,
     /// 1 gone, 2 an earlier answer missing, 0 untouched.
     pub gone: i32,
+    /// The selected list, saved only for an observed shared cancellation.
+    pub cancel_list: Option<u32>,
 }
 
 impl Marks {
     /// Nothing set.
-    pub const NONE: Marks = Marks { float_bits: None, gone: 0 };
+    pub const NONE: Marks = Marks { float_bits: None, gone: 0, cancel_list: None };
 }
 
 /// A list of the arena: its block and count as C's `{T *x; uint32_t nx;}`.
@@ -65,10 +67,28 @@ pub fn decode(spec: &[u8], r: &mut RecordReader, record: u32, a: &mut [u64], mar
             b'K' => {
                 let byte = u8(r);
                 let marked = byte & super::x4_needs::TASK_MARKED != 0;
-                let list = byte & !super::x4_needs::TASK_MARKED;
+                let observed = byte & super::x4_needs::TASK_OBSERVED != 0;
+                let ranked = byte & super::x4_needs::TASK_RANKED != 0;
+                let list = byte
+                    & !(super::x4_needs::TASK_MARKED
+                        | super::x4_needs::TASK_OBSERVED
+                        | super::x4_needs::TASK_RANKED);
                 let index = u32(r);
                 let mark = if marked { u32(r) } else { 0 };
-                if r.why.is_null() && (list >= super::x4_needs::TASK_LISTS || (marked && mark == 0)) {
+                let source = if observed { u64(r) } else { 0 };
+                let other = if ranked { u16(r) } else { 0 };
+                if r.why.is_null()
+                    && (list >= super::x4_needs::TASK_LISTS
+                        || (marked && mark == 0)
+                        || (ranked
+                            && (!observed
+                                || !super::tasks_find::rank_valid(index)
+                                || other > super::x4_needs::TASK_MAX))
+                        || (observed
+                            && (!marked
+                                || (!ranked && index >= super::x4_needs::TASK_MAX)
+                                || super::state::STATE.factions.get() != 0)))
+                {
                     r.why = CText::of(c"task");
                 }
                 if r.why.is_null() && r.run != 0 {
@@ -76,6 +96,28 @@ pub fn decode(spec: &[u8], r: &mut RecordReader, record: u32, a: &mut [u64], mar
                     let mark_of = |id: u64| c_api::task_mark(id, core::ptr::null());
                     a[i] = if a[0] == 0 {
                         0
+                    } else if observed {
+                        marks.cancel_list = Some(list);
+                        let yard = c_api::component_of(a[0]);
+                        if ranked {
+                            super::tasks_find::CHANGES.ranked(
+                                a[0],
+                                yard,
+                                source,
+                                (list, index, other),
+                                mark,
+                                |id| c_api::task_shared_mark(id),
+                            )
+                        } else {
+                            super::tasks_find::CHANGES.resolve(
+                                a[0],
+                                yard,
+                                source,
+                                (list, index),
+                                mark,
+                                mark_of,
+                            )
+                        }
                     } else if marked {
                         super::tasks_find::pick(c_api::component_of(a[0]), list, index, mark, mark_of)
                     } else {

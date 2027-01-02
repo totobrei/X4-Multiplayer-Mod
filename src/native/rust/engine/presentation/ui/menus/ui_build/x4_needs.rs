@@ -10,3 +10,7 @@ pub const TASK_LISTS: u32 = 2;
 pub const TASK_MAX: u32 = 4096;
 /// The list byte of a record that carries the task's mark (old records: the place alone).
 pub const TASK_MARKED: u32 = 0x80;
+/// A shared cancellation also carries the last step whose queue the sender saw.
+pub const TASK_OBSERVED: u32 = 0x40;
+/// A shared cancellation carries its rank and matching count in the old position word.
+pub const TASK_RANKED: u32 = 0x20;

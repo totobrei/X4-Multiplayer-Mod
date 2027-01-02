@@ -23,6 +23,22 @@ pub fn flush() -> bool {
         return false;
     }
     let length = STATE.open_length.get() as usize;
+    let incomplete = STATE.open.with_mut(|open| {
+        let data = &open[..length];
+        data.starts_with(&[super::types::KIND_LUA, 5])
+            && super::workbench::order(data, |id| c_api::claim(id).name).is_none()
+    });
+    if incomplete || !STATE.open_sale.get().ready(STATE.open_records.get()) {
+        if incomplete {
+            note(CText::of(c"InstallShipMod"), CText::of(c"incomplete_mod"));
+        } else {
+            note(CText::of(c"SellPlayerShip"), CText::of(c"incomplete_sale"));
+        }
+        STATE.dropped.fetch_add(1, SeqCst);
+        open_reset();
+        STATE.seq.set(STATE.seq.get().wrapping_add(1));
+        return false;
+    }
     let total = HEAD + length;
     let parts = total.div_ceil(PART_DATA);
     let records = STATE.open_records.get() as u8;

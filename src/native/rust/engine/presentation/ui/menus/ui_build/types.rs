@@ -26,7 +26,7 @@ pub const STRINGS_MAX: usize = 250;
 /// The refusals' ring (UIBUILD_RING).
 pub const RING: usize = 32;
 /// The highest Lua record ID (UIBUILD_LUA_MAX).
-pub const LUA_MAX: u32 = 4;
+pub const LUA_MAX: u32 = 5;
 /// The longest faction ID of a slot (UIBUILD_FACTION_ID).
 pub const FACTION_ID: usize = 48;
 /// A slot's faction ID with its terminating zero (UIBUILD_FACTION_ID_BYTES).
@@ -131,6 +131,8 @@ pub struct Rx {
     pub record: c_uint,
     /// The batch's record count.
     pub records: c_uint,
+    /// One-based debit record for the current shopping-list entry, zero when unrelated.
+    pub purchase: c_uint,
     /// Each record's answer.
     pub results: [u64; RECORDS_MAX],
     /// Each record's outcome: 1 ran, 2 skipped, 3 a Lua record that failed.
@@ -159,6 +161,7 @@ impl Rx {
         at: 0,
         record: 0,
         records: 0,
+        purchase: 0,
         results: [0; RECORDS_MAX],
         ran: [0; RECORDS_MAX],
         strings: 0,

@@ -83731,6 +83731,12 @@ void x4ubld_c_task_mark(void) {
 }
 #endif
 #ifndef X4_RUST_OWN_IMPORTS_UI_BUILD
+void x4ubld_c_task_shared_mark(void);
+void x4ubld_c_task_shared_mark(void) {
+    __builtin_trap();
+}
+#endif
+#ifndef X4_RUST_OWN_IMPORTS_UI_BUILD
 void x4ubld_c_tick(void);
 void x4ubld_c_tick(void) {
     __builtin_trap();

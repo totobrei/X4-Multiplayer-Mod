@@ -889,6 +889,37 @@ class ExportTests(unittest.TestCase):
         self.assertTrue(events)
         return ';'.join(f'{slot}:{op}:{hex_}' for op, hex_ in events)
 
+    def test_independent_inventory_refusals_share_the_receipt_but_not_the_chat_timer(self):
+        # Four legitimate clicks, then the recipe inputs, stock, known blueprints and person change before delivery.
+        craft = self.confirmation(2, "CRAFT={'gadget',2};menu('PlayerInfoMenu').buttonInventoryCraft()")
+        trade = self.confirmation(2, TradeTests.BUY, trade=True)
+        purchase = self.confirmation(2, self.buy(['ship_a'], 300))
+        assign = click(*alert_client(), 2, AssignTests.CLICK)
+        due = ';'.join([craft, trade, purchase] + [f'2:{op}:{data}' for op, data in assign])
+        expected = ('PUIREP_1:x|UIINV_1:2:craft:skipped:resources;2:trade:skipped:trader_stock;'
+                    '2:purchase:skipped:known_blueprint;2:assign:skipped:no_person')
+        kinds = ['inventory_refused', 'trade_refused', 'purchase_refused', 'crew_refused']
+        for own in (1, 2):
+            with self.subTest(own=own):
+                lua, g = alert_client()
+                lua.execute((DEV/'native_gate_chat.lua').read_text(encoding='utf-8'))
+                g.due, g.own = due, own
+                lua.execute("""
+                  local chat=X4LAN_CHAT
+                  shown={}
+                  chat.started=true
+                  chat.now=function() return 100 end
+                  chat.notice=function(text,color,kind) shown[#shown+1]=kind end
+                  inv_session(own,{trade=true,say=chat.urgent})
+                  INV.p2={scrap=3,chip=0};INV['300'].medkit=1;C.LearnBlueprint('ship_a');PERSON_GONE=true
+                  DUE={[50]=due,[51]=due}
+                  first=S.frame(50);again=S.frame(51)
+                """)
+                self.assertEqual((g.first, g.again), (expected, expected))
+                self.assertEqual(values(g.shown), kinds if own == 2 else [])
+                self.assertEqual((g.MONEY.player, g.MONEY.station, values(g.stock_calls)), (1000, 0, []))
+                self.assertEqual(values(g.crew_calls), ['npc:77:500@player']*2)  # lookup only, no posting
+
     def test_an_overlapping_blueprint_cart_is_refused_whole_and_a_different_purchase_still_runs(self):
         first = self.confirmation(1, self.buy([self.SEVEN[0]], 300))
         stale = self.confirmation(2, self.buy(self.SEVEN, 300))
@@ -994,7 +1025,7 @@ class ExportTests(unittest.TestCase):
         self.assertEqual((g.MONEY.player, g.MONEY.station), (700, 300))
 
     def words(self, lua, why):
-        return 'order_refused/' + lua.eval(f"X4LAN_UI_REPLAY_CORE.skipped_words(0x90,'purchase {why}')")
+        return 'purchase_refused/' + lua.eval(f"X4LAN_UI_REPLAY_CORE.skipped_words(0x90,'purchase {why}')")
 
     def test_apart_the_pcs_charge_alike_whatever_each_knows(self):
         """Dynamic Sector Loading, the players far from each other: one PC has heard of a licence or a blueprint, the other not
@@ -1541,6 +1572,34 @@ class DropTests(unittest.TestCase):
 
 
 class ScriptTests(unittest.TestCase):
+    def test_checked_blueprint_confirmations_measure_the_requested_wares_and_reject_a_wrong_recipient(self):
+        lua, g = client()
+        lua.execute('''
+          tools={gate=gate,C=C,env=env,ffi=ffi,own_slot=1,saved_id=function(s) return s=='rep' and 300ULL or 400ULL end,
+           saved_lua=function(s) return make_id('300') end}
+          C.GetFactionRepresentative=function() return REP or 300ULL end
+          env.GetComponentData=function(id,what) assert(what=='owner');return 'argon' end
+          env.GetContextByClass=function() return STATION or 400ULL end
+          env.GetWareData=function() return PRICE or 300,true end
+          local entries={{1,'every',1,7,{{'library_look','argon','module_a','module_b'}}}}
+          for t=1,5 do entries[#entries+1]={t,'inv_blueprints','rep',300,{'module_a'},'argon','yard'} end
+          plan=X4LAN_UI_REPLAY_CORE.script(entries,40,tools)
+          inv_session(1,{script=plan})
+          LOCAL=0;S.frame(41);LOCAL=1;REP=333ULL;S.frame(42);REP=nil;STATION=444ULL;S.frame(43)
+          STATION=nil;PRICE=400;S.frame(44);PRICE=nil;S.frame(45);LOCAL=0
+          assert(#pushed==1)
+          DUE={[46]='1:'..pushed[1][1]..':'..pushed[1][2]}
+          S.frame(46);C.LearnBlueprint('module_b');S.frame(47)
+        ''')
+        log = '\n'.join(values(g.logs))
+        for reason in ('inactive', 'representative', 'station', 'quote'):
+            self.assertIn('result=refused=' + reason, log)
+        self.assertIn('blueprints=1 money=300 rep=rep station=yard ware=module_a', log)
+        self.assertIn('blueprints=0 first=0 second=0 money=1000', log)
+        self.assertIn('blueprints=1 first=1 second=0 money=700', log)
+        self.assertIn('blueprints=2 first=1 second=1 money=700', log)
+        self.assertEqual(values(g.stock_calls), ['pay:player:300'])
+
     def test_the_scripted_ops_capture_as_the_buttons_do(self):
         lua, g = client()
         lua.execute('''tools={gate=gate,C=C,env=env,own_slot=2,saved_id=function(s) return 300ULL end}

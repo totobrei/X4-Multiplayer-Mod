@@ -45,6 +45,10 @@ pub fn batch_ok(rx: Address, why: &mut CText) -> bool {
                 *why = CText::of(c"ui_build_lua");
                 return false;
             }
+            if id == 5 && (super::state::STATE.factions.get() != 0 || flags != 0 || record != 0 || n == 0) {
+                *why = CText::of(c"ui_build_record");
+                return false;
+            }
         } else if kind == KIND_PLOT {
             if id != 0 || c_api::families() & FAMILY_BUILD == 0 {
                 *why = CText::of(c"ui_build_claim");

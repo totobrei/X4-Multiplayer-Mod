@@ -22,6 +22,12 @@ static unsigned char *tco_task_block;
 /* Marked tasks (GetBuildTaskInfo's stand-in): IDs 0x500..0x5ff are x4lan_player2's scouts, every other the
  * player's; a cancel takes the task out of the queued list (tco_queue, its end in tco_task_block). */
 static uint64_t tco_queue[8];
+static uibuild_task_info_t tco_task_without_model(uint64_t id) {
+    uibuild_task_info_t t = {0};
+    t.id = id;
+    t.faction = "player";
+    return t;
+}
 static uibuild_task_info_t tco_task_info(uint64_t id) {
     uibuild_task_info_t t = {0};
     t.id = id;
@@ -843,6 +849,54 @@ static void test_ui_construct_plan_v2(void) {
     printf("UI construct plan v2: the model's vectors both ways, version 1 read, 13 refusals\n");
 }
 #endif
+#if !defined(X4MP_RUST_UI_BUILD) && !defined(X4MP_RUST_UI_CONSTRUCT)
+/* Script-only append preserves every original ID and connection. Invalid input must not enqueue any action. */
+static void test_ui_construct_append(unsigned char *region) {
+    tco_world();
+    tco_objects();
+    const char *why = "";
+    uint64_t base = uicons_fingerprint(tco_planned_a.seq);
+    char spec[192];
+    const char *format = "append:30583,%016llx,%s";
+    const char *valid = "dockarea_x,100,0,2500";
+    snprintf(spec, sizeof(spec), format, (unsigned long long)base, valid);
+    tub_capture_phase(1);
+    /* Uncommitted edits in the open map. */
+    assert(!uicons_script_plan(TCO_STATION, spec, &why) && !strcmp(why, "append_base"));
+    void *seq = tco_planned_a.seq;
+    memcpy(tco_behavior + UICONS_BEHAVIOR_SEQUENCE, &seq, 8);
+    snprintf(spec, sizeof(spec), format, (unsigned long long)(base ^ 1), valid);
+    assert(!uicons_script_plan(TCO_STATION, spec, &why) && !strcmp(why, "append_base"));
+    const char *bad[] = {"dockarea_x,0,0,nan",   "dockarea_x,0,0,1e9",
+                         "dockarea_x,0,0,-5000", "dockarea_x,0,0,20;dockarea_x,0,0,10",
+                         "dockarea_x,0,0,0,1",   "nosuch_macro,0,0,100",
+                         "dockarea_x,0,0,",      "dockarea_x,,0,0"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        snprintf(spec, sizeof(spec), format, (unsigned long long)base, bad[i]);
+        assert(!uicons_script_plan(TCO_STATION, spec, &why));
+    }
+    snprintf(spec, sizeof(spec), format, (unsigned long long)base, valid);
+    assert(uicons_script_plan(TCO_STATION, spec, &why));
+    tub_capture_phase(0);
+    assert(uibuild_flush("test"));
+    tub_take_queue();
+    uint64_t counter = 2100;
+    memcpy(region + UICONS_CID_COUNTER, &counter, 8);
+    tco_tasks = 0;
+    assert(tco_apply(1, 609) == 1 && tco_tasks == 1);
+    assert(strstr(
+            tco_seen,
+            "n=3 cur=0 bm=0|0:id=500,m=prod_gen_refinedmetals_macro,c=-,p=65535,pc=-,t=42c80000.0.c2480000."));
+    assert(strstr(
+            tco_seen,
+            ",f=100,u=init|1:id=501,m=struct_y_macro,c=Snap_A,p=0,pc=connectionsnap001,t=42c80000.0.c2480000."));
+    assert(strstr(tco_seen, "2:id=835,m=dockarea_x,c=-,p=65535,pc=-,t=42c80000.0.451c4000."));
+    assert(*uicons_cid_counter() == 2101 && uicons_fingerprint(tco_planned_a.seq) == base);
+    seq = tco_editor.seq;
+    memcpy(tco_behavior + UICONS_BEHAVIOR_SEQUENCE, &seq, 8);
+    tco_objects();
+}
+#endif
 static void test_ui_construct(void) {
 #if !defined(X4MP_RUST_UI_BUILD) && !defined(X4MP_RUST_UI_CONSTRUCT)
     test_ui_construct_plan_v2();
@@ -1088,6 +1142,13 @@ static void test_ui_construct(void) {
     assert(tco_apply(1, 604) == 1 && tco_tasks == 1 && tco_cleanup.deleted == 1 &&
            strstr(tub_rows, "task=0 plan=0000000000000000"));
     tco_invalid = 0;
+    /* A rejected task leaves the way open. For an accepted one, keep exposing the original plan
+     * until build storage runs on the next tick, as seen when two editors are open on one HQ. */
+    tco_planned[0] = tco_planned_a.seq;
+    assert(tub_apply(2, 604, NULL, NULL) == 1 && tco_tasks == 2 && strstr(tub_rows, "task=1"));
+    tco_planned[0] = tco_planned_a.seq;
+    assert(tub_apply(1, 604, NULL, NULL) == 1 && tco_tasks == 2 && strstr(tub_rows, "skipped=plan_pending"));
+    assert(tub_apply(1, 605, NULL, NULL) == 1 && tco_tasks == 3 && strstr(tub_rows, "task=1"));
     tco_macro_wrong = 1;
     tco_tasks = 0;
     tco_apply(1, 605);
@@ -1148,6 +1209,11 @@ static void test_ui_construct(void) {
         typedef unsigned char (*cancel_fn)(uint64_t, uint64_t);
         const cancel_fn cancel = (cancel_fn)tub_entry("CancelConstruction");
         const uint64_t station = 0x9001;
+        /* Never create a shared bare-index cancellation if X4 cannot identify the order. */
+        uibuild_task_info = tco_task_without_model;
+        cancel(station, running[1]);
+        assert(!uibuild_open_records && !tub_calls[cancel_claim]);
+        uibuild_task_info = tco_task_info;
         assert(cancel(station, running[1]) == 1 && !tub_calls[cancel_claim]);
         char rows[512];
         const unsigned before = uibuild_open_records;
@@ -1173,7 +1239,6 @@ static void test_ui_construct(void) {
         /* Marked records (the owner's 18 Dec report): every PC has its own task IDs. "Cancel all" on two orders of
          * x4lan_player2 in one batch: the second record's place holds the player's order once the first ran; it
          * still takes its own company's order. Old records (place alone) took the player's order there. */
-        uibuild_task_info = tco_task_info;
         tub_cancel_hook = tco_task_cancel;
         /* a factions slot 2+'s menus see its own faction as "player": its capture's mark names the faction's ID */
         assert(uibuild_task_mark(0x31, "x4lan_player2") == uibuild_task_mark(0x531, NULL) &&
@@ -1212,6 +1277,58 @@ static void test_ui_construct(void) {
         assert(strstr(tub_rows, "CancelConstruction skipped=gone"));
         memcpy(&v[1], tasks + 8, 8);
         assert(v[1] == tco_queue + 2 && tco_queue[0] == 0x41 && tco_queue[1] == 0x42);
+        /* The wharf groups two identical ships of the shared company. All three pilots clicked
+         * "Cancel construction" on its first task while both were still in the queue. */
+        tub_capture_phase(1);
+        assert(cancel(station, 0x41) == 1);
+        tub_capture_phase(0);
+        assert(uibuild_flush("test"));
+        tub_take_queue();
+        assert(tco_apply(1, 610) == 1 && tub_calls[cancel_claim] == 1);
+        assert(!strcmp(tub_seen[cancel_claim], "9001;41;"));
+        assert(tco_apply(2, 610) == 1 && tub_calls[cancel_claim] == 1);
+        assert(strstr(tub_rows, "CancelConstruction skipped=gone"));
+        assert(tco_apply(3, 616) == 1 && tub_calls[cancel_claim] == 1);
+        assert(strstr(tub_rows, "CancelConstruction skipped=gone"));
+        memcpy(&v[1], tasks + 8, 8);
+        assert(v[1] == tco_queue + 1 && tco_queue[0] == 0x42);
+        /* A fresh click on the very same visible row now selects the other order. */
+        tub_capture_phase(1);
+        assert(cancel(station, 0x42) == 1);
+        tub_capture_phase(0);
+        assert(uibuild_flush("test"));
+        tub_take_queue();
+        assert(tco_apply(2, 618) == 1 && tub_calls[cancel_claim] == 2);
+        assert(!strcmp(tub_seen[cancel_claim], "9001;42;"));
+        memcpy(&v[1], tasks + 8, 8);
+        assert(v[1] == tco_queue);
+        /* No preceding cancellation. X4 starts the first scout while the click travels.
+         * A new identical order can even restore the length of the waiting list. */
+        static const uint64_t ordered[2] = {0x61, 0x62}, following[2] = {0x72, 0x73};
+        tco_queue_set(ordered, 2);
+        tub_capture_phase(1);
+        assert(cancel(station, ordered[0]) == 1);
+        tub_capture_phase(0);
+        assert(uibuild_flush("test"));
+        tub_take_queue();
+        running[0] = 0x71;
+        v[3] = running + 1;
+        memcpy(tasks + UIBUILD_TASK_STRIDE + 8, &v[3], 8);
+        tco_queue_set(following, 1);
+        assert(tco_apply(1, 620) == 1 && tub_calls[cancel_claim] == 2);
+        assert(strstr(tub_rows, "CancelConstruction skipped=gone"));
+        tco_queue_set(following, 2);
+        assert(tco_apply(2, 621) == 1 && tub_calls[cancel_claim] == 2);
+        assert(strstr(tub_rows, "CancelConstruction skipped=gone"));
+        tub_capture_phase(1);
+        assert(cancel(station, following[0]) == 1);
+        tub_capture_phase(0);
+        assert(uibuild_flush("test"));
+        tub_take_queue();
+        assert(tco_apply(1, 622) == 1 && tub_calls[cancel_claim] == 3);
+        assert(!strcmp(tub_seen[cancel_claim], "9001;72;"));
+        memcpy(&v[1], tasks + 8, 8);
+        assert(v[1] == tco_queue + 1 && tco_queue[0] == 0x73);
         uibuild_task_info = NULL;
         tub_cancel_hook = NULL;
         tco_task_block = NULL;
@@ -1335,6 +1452,7 @@ static void test_ui_construct(void) {
             "0:id=7d1,m=prod_gen_refinedmetals_macro,c=-,p=65535,pc=-,t=0.0.0.0.3f800000.0.0.0.0.3f800000.0.0.0.0.3f800000.0.,f=000,u=init|"));
     assert(strstr(tco_seen, "1:id=7d2,m=dockarea_x,c=Snap_A,p=0,pc=connectionsnap002,t=0.0.451c4000.0."));
 #if !defined(X4MP_RUST_UI_BUILD) && !defined(X4MP_RUST_UI_CONSTRUCT)
+    test_ui_construct_append(region);
     test_ui_construct_long(region);
 #endif
     /* ---- the construction ID counter: local draws go back at the probe frame's start and the UI move's end ---- */

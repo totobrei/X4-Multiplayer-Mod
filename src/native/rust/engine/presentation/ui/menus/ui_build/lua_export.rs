@@ -5,12 +5,13 @@
 use x4::float::{to_u32_c, to_u64_c};
 use x4::lua::Lua;
 use x4::math::floor;
-use x4::{CText, Row};
+use x4::{Address, CText, Row};
 
 use super::c_api;
+use super::payment::{self, Detail};
 use super::sale_quote::Quote;
 use super::state::STATE;
-use super::types::{EVENT_MAX, FACTION_ID, LUA_MAX, SLOTS};
+use super::types::{EVENT_MAX, FACTION_ID, LUA_MAX, RECORDS_MAX, RX_IDLE, SLOTS};
 use super::{batch_flush, claims_arm, parts_join, plot_size, record_apply, rows_write};
 
 /// `value` is a whole number in `low..=high` (C's isfinite, floor and range checks).
@@ -84,6 +85,8 @@ pub fn ui_build_add(lua: &mut Lua) -> i32 {
             c"TransferMoneyToPlayer"
         } else if id == 3.0 {
             c"SetComponentName"
+        } else if id == 5.0 {
+            c"InstallShipMod"
         } else {
             c"SignalObject"
         };
@@ -138,12 +141,14 @@ pub fn ui_build_part(lua: &mut Lua) -> i32 {
 }
 
 /// gate.ui_build_step(slot, tick): the next record of the slot's whole batch: 'ran', what | 'lua', id, hex, scope |
-/// 'done', what | nil, why (stopped). Lua id 2 adds a flag for a checked sale.
+/// 'done', what | nil, why (stopped). Transfers also report their link, with the local ship IDs or repair
+/// signal as a sixth value for a shared sale, refit or repair.
 pub fn ui_build_step(lua: &mut Lua) -> i32 {
     let slot = lua.number(1);
     let tick = lua.number(2);
     let mut what = [0u8; 128];
     let mut step = record_apply::Step::stopped();
+    let mut crew = [0u64; 6];
     if c_api::accept_ui() != 0
         && STATE.armed.get() != 0
         && c_api::replaying() != 0
@@ -151,13 +156,74 @@ pub fn ui_build_step(lua: &mut Lua) -> i32 {
         && tick.is_finite()
         && tick >= 1.0
     {
-        step = record_apply::step(to_u32_c(slot), to_u64_c(tick), &c_api::What::of(&mut what));
+        let answer = lua.number(3);
+        let review = if whole_in(answer, -3.0, 1.0) { answer as i32 } else { -3 };
+        step = record_apply::step_reviewed(
+            to_u32_c(slot),
+            to_u64_c(tick),
+            &c_api::What::of(&mut what),
+            review,
+            &mut crew,
+        );
     }
     let what_text = &what[..what.iter().position(|&b| b == 0).unwrap_or(what.len())];
+    let mut ids = [0; RECORDS_MAX * 8];
+    let mut detail = Detail::Plain;
+    let sale = step.lua == 2 && what_text == b"sale" && STATE.factions.get() == 0;
+    if step.answer == 2 && (step.lua == 1 || sale) {
+        let index = to_u32_c(slot) as usize - 1;
+        let rx = c_api::rx_address(index);
+        let checked = if sale {
+            let end = STATE.sale_end.at(index);
+            let sold = STATE.sale_count.get();
+            STATE.sale_ships.with_mut(|ships| payment::sale(c_api::rx_mut(rx), end, sold, ships, &mut ids))
+        } else {
+            payment::detail(rx, what_text, &mut ids)
+        };
+        match checked {
+            Ok(extra) => detail = extra,
+            Err(reason) => {
+                c_api::rx_mut(rx).state = RX_IDLE;
+                step.answer = -1;
+                step.why = CText::of(reason);
+            }
+        }
+    }
     match step.answer {
+        5 => {
+            lua.push_text(b"captain");
+            for value in &crew[..4] {
+                lua.push_text(&value.to_le_bytes());
+            }
+            5
+        }
+        4 => {
+            lua.push_text(b"claim");
+            lua.push_text(&crew[0].to_le_bytes());
+            lua.push_text(&crew[1].to_le_bytes());
+            3
+        }
+        3 => {
+            // Copy 64-bit IDs and NPC seeds as bytes. A Lua number would lose low bits.
+            lua.push_text(b"crew");
+            lua.push_text(&crew[0].to_le_bytes());
+            lua.push_text(&crew[1].to_le_bytes());
+            for i in [2, 4] {
+                lua.push_text(c_api::bytes_at(Address::new(crew[i] as usize), crew[i + 1] as usize * 8));
+            }
+            5
+        }
         1 => {
             lua.push_text(b"ran");
             lua.push_text(what_text);
+            // Return the local ID only for a sale that ran, never for a refused quote.
+            if what_text == b"SellPlayerShip" && STATE.sale_tick.get() == to_u64_c(tick) {
+                let count = STATE.sale_count.get();
+                if count != 0 {
+                    lua.push_text(&STATE.sale_ships.at(count - 1).to_le_bytes());
+                    return 3;
+                }
+            }
             2
         }
         2 => {
@@ -165,8 +231,40 @@ pub fn ui_build_step(lua: &mut Lua) -> i32 {
             lua.push_number(f64::from(step.lua));
             lua.push_text(c_api::hex_of(step.payload, step.length));
             lua.push_number(f64::from(step.scope));
-            if step.lua == 2 {
-                lua.push_flag(STATE.sale_end.at(to_u32_c(slot) as usize - 1) != 0);
+            if let Some((ship, order)) = step.workbench {
+                let rx = c_api::rx_address(to_u32_c(slot) as usize - 1);
+                let head = super::types::HEAD;
+                lua.push_text(&ship.to_le_bytes());
+                lua.push_text(&c_api::rx_mut(rx).buf[head..][order.ware]);
+                let payment = c_api::buf_address(rx, head + order.payment.start);
+                lua.push_text(c_api::hex_of(payment, order.payment.len() as u32));
+                return 7;
+            }
+            match detail {
+                Detail::Hulls(ships) => {
+                    lua.push_flag(true);
+                    lua.push_text(ships);
+                    return 6;
+                }
+                Detail::Repair { payload, length, task } => {
+                    // Lua has copied the debit. Its hex buffer can now hold the following signal.
+                    lua.push_number(2.0);
+                    lua.push_text(c_api::hex_of(payload, length));
+                    if let Some(quote) = task {
+                        lua.push_text(&quote);
+                        return 7;
+                    }
+                    return 6;
+                }
+                Detail::Licence(quote) => {
+                    lua.push_number(3.0);
+                    lua.push_text(&quote);
+                    return 6;
+                }
+                Detail::Plain => {}
+            }
+            if step.lua == 1 || step.lua == 2 {
+                lua.push_flag(if step.lua == 1 { what_text == b"purchase" } else { what_text == b"sale" });
                 return 5;
             }
             4

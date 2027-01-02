@@ -5,9 +5,8 @@
 //! panics with its C name (the test binary then aborts: a test of pure logic never calls C); an argument-free C flag
 //! (`fn x4c_row_widest() -> c_int`) answers 0, as a flag C never set.
 //! The engine's own C imports (`c_api!` imports and `c_vars`) are stood in by the macro itself under `cfg(test)`.
-//! mem_count's memory wrappers are the exception: on Windows they are Windows' own VirtualAlloc / VirtualFree (the
-//! counting is C's), so a test can allocate a `RunTable`; malloc, realloc and free are the C runtime's (a `CBlock`),
-//! and the guarded read is Windows' ReadProcessMemory: it fails where nothing is mapped, as C's does.
+//! The memory wrappers use the C runtime for CBlock and the host's page allocator for RunTable.
+//! The guarded read uses ReadProcessMemory on Windows or process_vm_readv on Linux.
 #![no_std]
 
 include!(concat!(env!("OUT_DIR"), "/stubs.rs"));
@@ -33,6 +32,17 @@ pub extern "C" fn x4c_try_finally(
     body(context);
     cleanup(context);
 }
+
+#[cfg(target_os = "linux")]
+mod linux_read;
+#[cfg(target_os = "linux")]
+pub use linux_read::x4c_read;
+#[cfg(target_os = "linux")]
+mod linux_pages;
+#[cfg(target_os = "linux")]
+pub use linux_pages::{x4c_virtual_alloc, x4c_virtual_free};
+#[cfg(target_os = "linux")]
+pub use runtime::{x4c_free, x4c_malloc, x4c_realloc};
 
 /// Safe no-op stand-ins for `gate`'s `x4perf_*` sibling bridge so `cargo test -p engine` links without `perf_engine`.
 mod perf_hooks_stubs {
@@ -294,6 +304,11 @@ mod memory {
         // SAFETY: as x4c_virtual_alloc.
         unsafe { VirtualFree(address, size, kind) }
     }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+mod runtime {
+    use core::ffi::c_void;
 
     unsafe extern "C" {
         fn malloc(size: usize) -> *mut c_void;

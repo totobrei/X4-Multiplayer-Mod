@@ -242,22 +242,47 @@ function K.virtual_undo(name,args,answer)
  if name=='AddAmmo' and added and added>0 then return 'RemoveAmmo',{args[1],args[2],added,args[4],true},5 end
  if name=='RemoveAmmo' and asked and asked>0 then return 'AddAmmo',{args[1],args[2],asked,args[4],true},5 end
 end
--- Each slider change of this client's planning copy goes on the replay session's ledger (R.plan_ledger) with its undo; the
--- trade family empties it at every SetVirtualCargoMode the menu sends and runs it backwards at a Confirm.
+-- Each slider change of this client's planning copy goes on the replay session's ledger (R.plan_ledger). A Confirm,
+-- a cancellation or an ordered operation on the same hold can undo those changes.
 function K.plan_note(R,stock,gate,name,args,answer)
  local undo,uargs,n=K.virtual_undo(name,args,answer)
  if not undo or not stock[undo] then return end
  R.plan_ledger=R.plan_ledger or {}
  R.plan_ledger[#R.plan_ledger+1]=function()
-  gate.ui_replay_bypass(1)
+  -- S.apply already owns the replay phase. The native flag is not a depth
+  -- counter: closing a nested phase would also close the caller's trade scope.
+  local local_preview=not R.replaying
+  if local_preview then gate.ui_replay_bypass(1) end
   local ok=pcall(stock[undo],unpack(uargs,1,n))
-  gate.ui_replay_bypass(0)
+  if local_preview then gate.ui_replay_bypass(0) end
   return ok
  end
 end
 K.TRADE_DONE='$TradeDone'
 K.CRAFT_MAX=100000                     -- pieces in one craft click
 K.NOTICE_TICKS=90
+-- The representative's ware keys in the active company, including on clients that never opened the menu.
+function K.blueprint_library(ffi,C)
+ if not pcall(ffi.typeof,'UIBlueprint') then
+  ffi.cdef('typedef struct { const char* macro; const char* ware; const char* productionmethodid; } UIBlueprint;')
+ end
+ pcall(ffi.cdef,'uint32_t GetNumBlueprints(const char* set, const char* category, const char* macroname);')
+ pcall(ffi.cdef,'uint32_t GetBlueprints(UIBlueprint* result, uint32_t resultlen, const char* set, const char* category, const char* macroname);')
+ local count=tonumber(C.GetNumBlueprints('','',''))
+ if not count or count<0 then return end
+ local library={}
+ if count>0 then
+  local known=ffi.new('UIBlueprint[?]',count)
+  if tonumber(C.GetBlueprints(known,count,'','',''))~=count then return end
+  for i=0,count-1 do
+   if known[i].ware==nil then return nil,'missing_ware' end
+   local ware=ffi.string(known[i].ware)
+   if ware=='' then return nil,'empty_ware' end
+   library[ware]=true
+  end
+ end
+ return library,count
+end
 -- p: gate, C (ffi.C), ffi, env (the Lua globals), log, replay (the replay core's session: ctx, ops, extras), own_slot,
 -- factions (factions mode), trade (the trade family is armed), mpp (missions per player: the slots' scopes), notify(text)
 -- or nil, menus() -> the stock menu tables.
@@ -1363,23 +1388,9 @@ function K.session(p)
    wanted[ware]=true
   end
   if apart then return end
-  -- The trader may never have opened on this client.
-  if not pcall(p.ffi.typeof,'UIBlueprint') then
-   p.ffi.cdef('typedef struct { const char* macro; const char* ware; const char* productionmethodid; } UIBlueprint;')
-  end
-  pcall(p.ffi.cdef,'uint32_t GetNumBlueprints(const char* set, const char* category, const char* macroname);')
-  pcall(p.ffi.cdef,'uint32_t GetBlueprints(UIBlueprint* result, uint32_t resultlen, const char* set, const char* category, const char* macroname);')
-  local count=tonumber(C.GetNumBlueprints('','',''))
-  if not count or count<0 then return 'library_unavailable' end
-  if count==0 then return end
-  local known=p.ffi.new('UIBlueprint[?]',count)
-  if tonumber(C.GetBlueprints(known,count,'','',''))~=count then return 'library_unavailable' end
-  for i=0,count-1 do
-   if known[i].ware==nil then return 'library_unavailable' end
-   local ware=p.ffi.string(known[i].ware)
-   if ware=='' then return 'library_unavailable' end
-   if wanted[ware] then return 'known_blueprint' end
-  end
+  local known=K.blueprint_library(p.ffi,C)
+  if not known then return 'library_unavailable' end
+  for _,ware in ipairs(items) do if known[ware] then return 'known_blueprint' end end
  end
  local purchase_staged={}   -- slot -> {mode=, items...}: the parts of a purchase ahead of its final event
  local function run_purchase(slot,args,n)
@@ -2044,6 +2055,7 @@ end
 --   {tick,'inv_craft',ware,amount}                          the Craft button: the resources out, the product in
 --   {tick,'inv_trade',saved trader,money,{ware,amount,...}}  a trader's Confirm: positive amounts come to the player
 --   {tick,'inv_blueprints',saved representative,price,{ware,...}}  the blueprint trader's Confirm (the export, then the price)
+--     Optional faction and saved station check the live representative and payee for a single module quote.
 --   {tick,'inv_research',ware,saved research module} / {tick,'inv_research_cancel',saved research module}
 --                                     ('hq' for the module: the first research module of this client's own faction's
 --                                     headquarters, as the research menu finds it)
@@ -2151,12 +2163,29 @@ function K.script_call(e,tools)
  end
  if op=='inv_blueprints' then return function(S)
    local I=assert(S.inventory,'ui replay script: the inventory family is off')
-   local container=tools.env.GetContextByClass(tools.saved_id(e[3]),'container',false)
+   local env,C=tools.env,tools.C
+   local actor=e[6] and tools.saved_lua(e[3]) or tools.saved_id(e[3])
+   local container=env.GetContextByClass(actor,'container',false)
+   local checked=''
+   if e[6] then
+    if I.applying or S.replaying or tools.gate.ui_replay_local()~=1 then return 'refused=inactive' end
+    pcall(tools.ffi.cdef,'UniverseID GetFactionRepresentative(const char* factionid);')
+    local rep=C.GetFactionRepresentative(e[6])
+    if rep==0 or rep~=tools.saved_id(e[3]) or env.GetComponentData(actor,'owner')~=e[6] then return 'refused=representative' end
+    local station=container and (type(container)=='cdata' and container or env.ConvertIDTo64Bit(container))
+    if not station or station==0 or station~=tools.saved_id(e[7]) or env.GetComponentData(container,'owner')~=e[6] then
+     return 'refused=station'
+    end
+    if #e[5]~=1 then return 'refused=selection' end
+    local price,available=env.GetWareData(e[5][1],'maxprice','hasblueprint')
+    if not available or tonumber(price)~=e[4] then return 'refused=quote' end
+    checked=' rep='..e[3]..' station='..e[7]..' ware='..e[5][1]
+   end
    I.script_scope('purchase',function()
     for _,ware in ipairs(e[5]) do tools.C.LearnBlueprint(ware) end
     tools.env.TransferPlayerMoneyTo(e[4],container)
    end)
-   return 'blueprints='..#e[5]..' money='..tostring(e[4]) end
+   return 'blueprints='..#e[5]..' money='..tostring(e[4])..checked end
  end
  if op=='inv_research' then return function(S)
    local I=assert(S.inventory,'ui replay script: the inventory family is off')

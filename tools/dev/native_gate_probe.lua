@@ -7954,7 +7954,7 @@ function pilot_view.arm_ui_replay(slot,window)
     ticklog.loud('UI_BUILD_LOADOUT_EMPTY','macro='..tostring(macro)..' why='..tostring(ok and 'no loadout' or l),false)   -- the scripted plan gets an empty loadout
     return ffi.new('UILoadout2')
    end}
-  local B=bcore.session{gate=gate,C=ffi.C,env=_G,log=ticklog.write,mask=mask,replay=S,own_slot=slot,slot_ships=slot_ships,factions=not coop,long=cfg.native_gate_ui_build_long and true or nil,notify=ticklog.notice,present=present,
+  local B=bcore.session{gate=gate,C=ffi.C,env=_G,log=ticklog.write,mask=mask,replay=S,own_slot=slot,slots=tools.slots,slot_ships=slot_ships,factions=not coop,long=cfg.native_gate_ui_build_long and true or nil,notify=ticklog.notice,present=present,
    local_mark=gate.runtime_ids_probe,script=bcore.script(bplan,window[1],btools),fund=fund and {tick=window[1]-4,amount=fund} or nil,
    menus=function() return type(Menus)=='table' and Menus or {} end}
   pilot_view.ui_build=B
@@ -7975,6 +7975,10 @@ function pilot_view.arm_ui_replay(slot,window)
  if S.mod_answers and X4LAN_JOIN_CORE then X4LAN_JOIN_CORE.provide('mod_answers',S.mod_answers.join_state,S.mod_answers.join_restore) end
  -- Hot join: the company a slot keeps after its ship was sold is in no save (K.companies in the replay core).
  if X4LAN_JOIN_CORE then X4LAN_JOIN_CORE.provide('slot_company',S.companies.state,S.companies.restore) end
+ -- A joining pilot starts with the same applied trade history as the running company.
+ if S.trade and S.trade.order_state and X4LAN_JOIN_CORE then
+  X4LAN_JOIN_CORE.provide('trade_orders',S.trade.order_state,S.trade.order_restore)
+ end
  ticklog.ui_replay=S
  S.split=ticklog.split   -- the frame's u_* parts, with the profile only
  S.light=ticklog.light_on()

@@ -38,7 +38,7 @@ static const char *uibuild_task_company(const char *shown, const char *own) {
 
 /* 0: no mark (no such task here, or no GetBuildTaskInfo). player_as: at the capture of a factions slot 2+ its own
  * faction's ID, else NULL (the step reads the names as they are). */
-static uint32_t uibuild_task_mark(uint64_t id, const char *player_as) {
+static uint32_t uibuild_task_key(uint64_t id, const char *player_as, int shared) {
     static uibuild_task_info_fn x4;
     uibuild_task_info_fn f = uibuild_task_info;
     if (!f) {
@@ -55,9 +55,35 @@ static uint32_t uibuild_task_mark(uint64_t id, const char *player_as) {
         return 0;
     }
     uint32_t h = 2166136261u;
-    uibuild_task_hash(&h, t.macro);
+    const char *model = t.macro;
+    char name[257];
+    if (shared) {
+        if (!t.faction || !t.faction[0]) {
+            return 0;
+        }
+        /* An upgrade can name an existing ship instead of a new hull (the dock's abort
+         * prompt). Use the replay layer's portable identity, never this PC's task ID. */
+        if (!model || !model[0]) {
+            const uint32_t ship = t.component ? uirep_check_of(t.component) : 0;
+            if (!ship || !uirep_macro_name(uirep_component(t.component), name, sizeof(name))) {
+                return 0;
+            }
+            model = name;
+            uibuild_task_hash(&h, "component");
+            h = (h ^ ship) * 16777619u;
+        }
+    }
+    uibuild_task_hash(&h, model);
     uibuild_task_hash(&h, uibuild_task_company(t.faction, player_as));
     return h ? h : 1u;
+}
+
+static uint32_t uibuild_task_mark(uint64_t id, const char *player_as) {
+    return uibuild_task_key(id, player_as, 0);
+}
+
+static uint32_t uibuild_task_shared_mark(uint64_t id) {
+    return uibuild_task_key(id, NULL, 1);
 }
 
 #ifndef X4MP_RUST_UI_BUILD
@@ -137,5 +163,265 @@ static uint64_t uibuild_task_pick(unsigned char *container, unsigned list, uint3
         }
     }
     return 0;
+}
+
+/* A confirmed shared cancellation can move an identical order into the selected row. Save the list
+ * before the first success of each step. Each PC binds pending clicks to its OWN original task IDs.
+ * No per-frame polling. The probe's UI thread owns both capture and apply. */
+#define UIBUILD_TASK_OBSERVED 0x40u
+#define UIBUILD_TASK_RANKED 0x20u
+#define UIBUILD_TASK_HISTORY 64u
+typedef struct {
+    uint32_t count;
+    uint64_t ids[UIBUILD_TASK_MAX];
+    uint32_t marks[UIBUILD_TASK_MAX];
+    unsigned char gone[UIBUILD_TASK_MAX];
+} uibuild_task_orders;
+typedef struct {
+    uint64_t station, tick;
+    unsigned list;
+    uibuild_task_orders orders[UIBUILD_TASK_LISTS];
+} uibuild_task_before;
+static struct {
+    uint64_t retired;
+    unsigned first, count;
+    uibuild_task_before rows[UIBUILD_TASK_HISTORY];
+} uibuild_task_changes;
+
+/* A shared purchase can fill a row vacated by an automatic start, restoring the same count.
+ * The task number returned by AddBuildTask6 is local. Never send or compare it across PCs. */
+typedef struct {
+    uint64_t station, tick, id;
+} uibuild_task_addition;
+static struct {
+    uint64_t retired;
+    unsigned next, count;
+    uibuild_task_addition rows[UIBUILD_TASK_HISTORY];
+} uibuild_task_additions;
+
+static void uibuild_task_added(uint64_t station, uint64_t tick, uint64_t id) {
+    uibuild_task_addition *entry = &uibuild_task_additions.rows[uibuild_task_additions.next];
+    if (uibuild_task_additions.count == UIBUILD_TASK_HISTORY) {
+        uibuild_task_additions.retired = entry->tick;
+    } else {
+        ++uibuild_task_additions.count;
+    }
+    *entry = (uibuild_task_addition){station, tick, id};
+    uibuild_task_additions.next = (uibuild_task_additions.next + 1) % UIBUILD_TASK_HISTORY;
+}
+
+static int uibuild_task_newer(uint64_t station, uint64_t id, uint64_t source) {
+    unsigned at = uibuild_task_additions.next;
+    for (unsigned i = 0; i < uibuild_task_additions.count; ++i) {
+        at = (at + UIBUILD_TASK_HISTORY - 1) % UIBUILD_TASK_HISTORY;
+        const uibuild_task_addition *entry = &uibuild_task_additions.rows[at];
+        if (entry->tick <= source) {
+            break;
+        }
+        if (entry->station == station && entry->id == id) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Ranked K: flags/list, u16 rank, u16 matching orders here, u32 mark, u64 step, u16 matching
+ * orders on the other list. Keep the two adjacent u16s in the old position word, little endian. */
+static int uibuild_task_rank_valid(uint32_t packed) {
+    const uint32_t count = packed >> 16;
+    return count <= UIBUILD_TASK_MAX && (packed & 0xffffu) < count;
+}
+
+static int uibuild_task_rank(unsigned char *object, unsigned list, uint64_t id, uint32_t mark,
+                             uint32_t *packed, unsigned *other) {
+    uint32_t rank = UIBUILD_TASK_MAX, population[UIBUILD_TASK_LISTS] = {0};
+    for (unsigned side = 0; side < UIBUILD_TASK_LISTS; ++side) {
+        uintptr_t begin;
+        uint32_t count;
+        if (!uibuild_task_list(object, list ^ side, &begin, &count)) {
+            return 0;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t value;
+            uint32_t key;
+            if (!read_local((const void *)(begin + 8u * i), &value, 8) ||
+                !(key = uibuild_task_shared_mark(value))) {
+                return 0;
+            }
+            if (key == mark) {
+                if (value == id) {
+                    if (side || rank != UIBUILD_TASK_MAX) {
+                        return 0;
+                    }
+                    rank = population[side];
+                }
+                ++population[side];
+            }
+        }
+    }
+    if (rank == UIBUILD_TASK_MAX) {
+        return 0;
+    }
+    *packed = (population[0] << 16) | rank;
+    *other = population[1];
+    return 1;
+}
+
+/* Legacy clicks use the first change in the selected list. Ranked clicks use the first change
+ * at the wharf (UIBUILD_TASK_LISTS), before a change to either population. */
+static uibuild_task_before *uibuild_task_prior(uint64_t station, unsigned list, uint64_t source) {
+    for (unsigned i = 0; i < uibuild_task_changes.count; ++i) {
+        const unsigned at = (uibuild_task_changes.first + i) % UIBUILD_TASK_HISTORY;
+        uibuild_task_before *row = &uibuild_task_changes.rows[at];
+        if (row->tick > source && row->station == station &&
+            (list == UIBUILD_TASK_LISTS || row->list == list)) {
+            return row;
+        }
+    }
+    return NULL;
+}
+
+static int uibuild_task_snapshot(uibuild_task_before *before, uint64_t station, unsigned char *object,
+                                 unsigned list, uint64_t tick) {
+    if (tick && uibuild_task_prior(station, list, tick - 1)) {
+        return 0;
+    }
+    before->station = station;
+    before->tick = tick;
+    before->list = list;
+    for (unsigned side = 0; side < UIBUILD_TASK_LISTS; ++side) {
+        uibuild_task_orders *orders = &before->orders[side];
+        orders->count = UIBUILD_TASK_MAX + 1;
+        uintptr_t begin;
+        uint32_t count;
+        if (uibuild_task_list(object, side, &begin, &count) &&
+            (!count || read_local((const void *)begin, orders->ids, count * sizeof(orders->ids[0])))) {
+            orders->count = count;
+            for (unsigned i = 0; i < count; ++i) {
+                orders->marks[i] = uibuild_task_shared_mark(orders->ids[i]);
+            }
+        }
+    }
+    return 1;
+}
+
+static void uibuild_task_cancelled(const uibuild_task_before *before, uint64_t station, uint64_t id) {
+    if (before) {
+        if (uibuild_task_changes.count == UIBUILD_TASK_HISTORY) {
+            uibuild_task_changes.retired = uibuild_task_changes.rows[uibuild_task_changes.first].tick;
+            uibuild_task_changes.first = (uibuild_task_changes.first + 1) % UIBUILD_TASK_HISTORY;
+            --uibuild_task_changes.count;
+        }
+        const unsigned at =
+                (uibuild_task_changes.first + uibuild_task_changes.count++) % UIBUILD_TASK_HISTORY;
+        /* Only touch the rows that actually exist, not the maximum supported queue. */
+        uibuild_task_before *saved = &uibuild_task_changes.rows[at];
+        saved->station = before->station;
+        saved->tick = before->tick;
+        saved->list = before->list;
+        for (unsigned side = 0; side < UIBUILD_TASK_LISTS; ++side) {
+            uibuild_task_orders *dest = &saved->orders[side];
+            const uibuild_task_orders *src = &before->orders[side];
+            dest->count = src->count;
+            if (src->count <= UIBUILD_TASK_MAX) {
+                memcpy(dest->ids, src->ids, src->count * sizeof(src->ids[0]));
+                memcpy(dest->marks, src->marks, src->count * sizeof(src->marks[0]));
+                memset(dest->gone, 0, src->count);
+            }
+        }
+    }
+    /* The successful call also wins if the queue still shows the cancelled task. */
+    for (unsigned i = 0; i < uibuild_task_changes.count; ++i) {
+        uibuild_task_before *row = &uibuild_task_changes.rows[i];
+        if (row->station != station) {
+            continue;
+        }
+        for (unsigned side = 0; side < UIBUILD_TASK_LISTS; ++side) {
+            uibuild_task_orders *orders = &row->orders[side];
+            if (orders->count > UIBUILD_TASK_MAX) {
+                continue;
+            }
+            for (unsigned j = 0; j < orders->count; ++j) {
+                if (orders->ids[j] == id) {
+                    orders->gone[j] = 1;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/* If the original row cannot be proved, skip the stale click. No fallback to a similar order. */
+static uint64_t uibuild_task_observed(unsigned char *object, uint64_t station, unsigned list, uint32_t index,
+                                      uint32_t mark, uint64_t source) {
+    if (source < uibuild_task_changes.retired) {
+        return 0;
+    }
+    const uibuild_task_before *row = uibuild_task_prior(station, list, source);
+    if (!row) {
+        return uibuild_task_pick(object, list, index, mark);
+    }
+    const uibuild_task_orders *orders = &row->orders[list];
+    const uint64_t id = orders->count <= UIBUILD_TASK_MAX && index < orders->count && !orders->gone[index]
+                                ? orders->ids[index]
+                                : 0;
+    return id && uibuild_task_find(object, id, &list, &index) && uibuild_task_mark(id, NULL) == mark ? id : 0;
+}
+
+/* No earlier confirmed edit: never chase a promoted order into the running list by model.
+ * With an edit: count even its tombstones, then check the selected local ID and list. */
+static uint64_t uibuild_task_ranked(unsigned char *object, uint64_t station, unsigned list, uint32_t packed,
+                                    uint32_t mark, uint64_t source, unsigned other) {
+    if (source < uibuild_task_changes.retired || source < uibuild_task_additions.retired) {
+        return 0;
+    }
+    const uibuild_task_before *row = uibuild_task_prior(station, UIBUILD_TASK_LISTS, source);
+    uint64_t selected = 0;
+    for (unsigned side = 0; side < UIBUILD_TASK_LISTS; ++side) {
+        const unsigned which = list ^ side;
+        const uibuild_task_orders *orders = row ? &row->orders[which] : NULL;
+        uintptr_t begin = 0;
+        uint32_t count = 0, matches = 0;
+        if (orders) {
+            count = orders->count;
+            if (count > UIBUILD_TASK_MAX) {
+                return 0;
+            }
+        } else if (!uibuild_task_list(object, which, &begin, &count)) {
+            return 0;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t value;
+            if (orders) {
+                value = orders->ids[i];
+            } else if (!read_local((const void *)(begin + 8u * i), &value, 8)) {
+                return 0;
+            }
+            if (uibuild_task_newer(station, value, source)) {
+                continue;
+            }
+            const uint32_t key = orders ? orders->marks[i] : uibuild_task_shared_mark(value);
+            if (!key) {
+                return 0;
+            }
+            if (key == mark) {
+                if (!side && matches == (packed & 0xffffu) && (!orders || !orders->gone[i])) {
+                    selected = value;
+                }
+                ++matches;
+            }
+        }
+        if (matches != (side ? other : packed >> 16)) {
+            return 0;
+        }
+    }
+    /* A task promoted since the earlier edit now requires a fresh menu decision. */
+    unsigned current;
+    uint32_t index;
+    if (row && (!selected || !uibuild_task_find(object, selected, &current, &index) || current != list ||
+                uibuild_task_shared_mark(selected) != mark)) {
+        return 0;
+    }
+    return selected;
 }
 #endif

@@ -289,11 +289,19 @@ function K.encode_call(...)
  if not ok then return nil,'error('..tostring(hex)..')' end
  return hex,why
 end
-function encode_call(args,n,ctx,limit)
+function encode_call(args,n,ctx,limit,numeric_id)
  if n>ITEMS_MAX then return nil,'count' end
  local out={byte_hex(n)}
  for i=1,n do
-  local h,why=encode_value(args[i],ctx,0)
+  local h,why
+  if i==numeric_id and type(args[i])=='number' then
+   -- The menu gave us a component as a Lua number. Use the same ID tag as uint64_t,
+   -- never silently round the runtime or reuse it without a portable identity.
+   local v=args[i]
+   local ref=v>0 and v<2^53 and v%1==0 and ctx.ref(v)
+   if not ref or ref:sub(-8)=='00000000' then return nil,'unmapped' end
+   h=byte_hex(TAG.id)..ref
+  else h,why=encode_value(args[i],ctx,0) end
   if not h then return nil,why end
   out[#out+1]=h
  end
@@ -783,8 +791,226 @@ function K.length_refusal(family,what)
  return 'Multiplayer: '..thing..' is too large to share in one go - nothing happened. Select fewer at a time and try again.'
 end
 K.FRIENDS_SHIP='friends_ship'   -- why an order for a ship of another player's company does nothing
+-- X4 addresses the queue by position. A successful RemoveOrder2 (Iqbkb) shifts
+-- the tail, AdjustOrder (Iqqbbk) only the inclusive range between its endpoints.
+-- Resolve both indices exactly as queue_run.rs does, including pending creates.
+function K.edit_rows(gate,slot,hex)
+ local moving=#hex==50 and hex:sub(1,2)=='07'
+ if not moving and (#hex~=42 or hex:sub(1,2)~='08') then return end
+ local ctl=gate.ui_replay_resolve(hex:sub(7,6+K.REF_HEX))
+ if not ctl then return end   -- the native path handles gone, bad references and decode errors
+ local bytes=K.hex2bin(hex)
+ local lo,hi=bytes:byte(2,3)
+ local function row(at)
+  local a,b,c,d=bytes:byte(at,at+3)
+  local index=a+256*b+65536*c+16777216*d
+  if index==0 then return end
+  local mapped=gate.ui_replay_queue_index(slot,ctl,index,lo+256*hi)
+  if mapped and mapped>0 then return mapped end
+ end
+ local index=row(16)
+ if not index then return end
+ if not moving then return ctl,'RemoveOrder2',index end
+ local dest=row(20)
+ if dest then return ctl,'AdjustOrder',index,dest end
+end
+
+-- The native gate has already validated this v1 section. Its send tick wraps at 16 bits.
+-- Retain only queue edits, cargo reservations and station edits during the input window (PILOT_DELAY_MAX).
+K.EDIT_WINDOW=30
+K.SYNC_SCREEN='X4LAN_Sync'
+K.SYNC_WIRE=K.SYNC_SCREEN:gsub('.',function(c) return byte_hex(c:byte()) end)
+function K.stage_edits(S,slot,tick,payload)
+ if payload:sub(1,2)~='01' or not (payload:find('441508',1,true) or payload:find('441907',1,true)
+                                   or payload:find('45',1,true) or payload:find('46',1,true)
+                                   or payload:find('58',1,true) or payload:find('59',1,true)
+                                   or payload:find(K.SYNC_WIRE,1,true)) then return end
+ local source=tonumber(payload:sub(3,4),16)+256*tonumber(payload:sub(5,6),16)
+ source=tick-(tick-source)%65536
+ local at,frame=9
+ for i=1,tonumber(payload:sub(7,8),16) do
+  local op,n=tonumber(payload:sub(at,at+1),16),tonumber(payload:sub(at+2,at+3),16)
+  at=at+4
+  local T=X4LAN_UI_TRADE
+  local trade=op==T.OP_LUA and tonumber(payload:sub(at,at+1),16)
+  if op==K.OP_QUEUE and ((n==21 and payload:sub(at,at+1)=='08') or (n==25 and payload:sub(at,at+1)=='07'))
+    or op==K.OP_QUEUE_PARAM or op==K.OP_QUEUE_LIST
+    or op==K.OP_LUA_GLOBAL and payload:sub(at,at+2*n-1):find(K.SYNC_WIRE,1,true)
+    or trade and (trade==1 or T.SETTINGS[T.GLOBALS[trade]])
+    or op==T.OP_FFI and T.OFFER_SETTINGS[tonumber(payload:sub(at,at+1),16)] then
+   local hex=op..':'..payload:sub(at,at+2*n-1)
+   frame=frame or {source=source}
+   frame[hex]=(frame[hex] or 0)+1
+  end
+  at=at+2*n
+ end
+ if frame then
+  S.edit_inputs=S.edit_inputs or {}
+  local inputs=S.edit_inputs[slot] or {}
+  S.edit_inputs[slot]=inputs
+  local i=source%(K.EDIT_WINDOW+1)
+  -- The gate accepts a retransmission of an identical staged section. Do not restore consumed entries.
+  if not inputs[i] or inputs[i].source~=source then inputs[i]=frame end
+ end
+end
+
+-- Delivery is ordered per slot. The same bytes can be in flight again after a fresh click.
+function K.edit_source(S,slot,op,hex,tick)
+ local inputs=S.edit_inputs and S.edit_inputs[slot]
+ if inputs then
+  hex=op..':'..hex
+  for source=math.max(0,tick-K.EDIT_WINDOW),tick-1 do
+   local frame=inputs[source%(K.EDIT_WINDOW+1)]
+   if frame and frame.source==source and (frame[hex] or 0)>0 then
+    frame[hex]=frame[hex]-1
+    return source
+   end
+  end
+ end
+ return tick -- a local batch without a wire section still has the same-frame guard
+end
+
+-- History belongs to the session. A click observes successful changes from its send step through its
+-- apply step, never a wall-clock timeout or an old entry in a recycled ring slot. Read until the
+-- authoritative operation succeeds; only then publish its changed rows, fields or remaining units.
+function K.edit_frame(history,tick,create)
+ local i=tick%(K.EDIT_WINDOW+1)
+ local frame=history[i]
+ if frame and frame.tick==tick then return frame end
+ if create then frame={tick=tick};history[i]=frame;return frame end
+end
+function K.remaining(history,key,source,tick)
+ for when=tick,source,-1 do
+  local frame=K.edit_frame(history,when)
+  if frame and frame[key]~=nil then return frame[key] end
+ end
+end
+-- Different slots may set a simple field to the same value. A composite edit (no value) holds
+-- the whole field for its slot, including related calls made by the same menu callback.
+function K.exclusive_edit(history,key,slot,value,source,tick)
+ for when=tick,source,-1 do
+  local frame=K.edit_frame(history,when)
+  local edits=frame and frame[key]
+  if edits then
+   for other,prior in pairs(edits) do
+    if slot~=other and value~=prior then return nil,'setting_changed' end
+   end
+  end
+ end
+ return function()
+  local frame=K.edit_frame(history,tick,true)
+  local edits=frame[key] or {};frame[key]=edits;edits[slot]=value==nil and true or value
+ end
+end
+
+function K.queue_note(S,ctl,tick,edit)
+ S.queue_edits=S.queue_edits or {}
+ local edits=K.edit_frame(S.queue_edits,tick,true)
+ local rows=edits[ctl] or {};edits[ctl]=rows
+ rows[#rows+1]=edit
+end
+-- A trade-only or priority-only clear can leave a prefix intact. The IDs are
+-- local to X4. Compare them on this PC across the one stock call only.
+function K.queue_ids(C,id)
+ local rows={}
+ for i=1,tonumber(C.GetNumOrders(id)) do
+  local key=C.GetOrderID(id,i)
+  if not key or key==0 then return end
+  rows[i]=key
+ end
+ return rows
+end
+function K.queue_clear(S,C,slot,ctl,id,flags,tick,coop)
+ local before
+ if coop and flags and flags>0 then
+  local ok,ids=pcall(K.queue_ids,C,id)
+  if ok then before=ids end
+ end
+ local ok,cleared
+ if flags then ok,cleared=pcall(C.RemoveAllOrders2,id,flags%2==1,flags>=2)
+ else ok,cleared=pcall(C.RemoveAllOrders,id) end
+ if ok and cleared and coop then
+  local first=1
+  if before then
+   local read,after=pcall(K.queue_ids,C,id)
+   if read and after then
+    while before[first] and before[first]==after[first] do first=first+1 end
+    if first>#before then return ok,'clear2' end
+   end
+  end
+  K.queue_note(S,ctl,tick,{slot=slot,first=first,last=math.huge})
+ end
+ return ok,flags and 'clear2' or 'clear'
+end
+-- A parameter may belong to a new order in this slot's own batch. Any change
+-- before the successful create cannot have shifted that order, even when its
+-- predicted and real indices happen to be equal. Later changes still count.
+function K.stale_row(S,ctl,slot,index,source,tick,predicted)
+ if not S.queue_edits then return false end
+ for when=tick,source,-1 do
+  local edits=K.edit_frame(S.queue_edits,when)
+  local rows=edits and edits[ctl]
+  if rows then
+   for i=#rows,1,-1 do
+    local edit=rows[i]
+    if edit.made then
+     if slot==edit.slot and predicted==edit.predicted and index==edit.made then return false end
+    elseif slot~=edit.slot and index>=edit.first and index<=edit.last then return true end
+   end
+  end
+ end
+ return false
+end
+function K.queue_apply(S,gate,slot,hex,tick)
+ local ctl,action,index,dest=K.edit_rows(gate,slot,hex)
+ if not ctl then
+  local ok,what=gate.ui_replay_queue_run(slot,hex)
+  if ok==1 and S.queue_edits and type(what)=='string' and (hex:sub(1,2)=='05' or hex:sub(1,2)=='0c') then
+   local made,predicted=what:match('=(%d+)/(%d+)$')
+   if made and made~='0' and predicted~='0' then
+    ctl=gate.ui_replay_resolve(hex:sub(7,6+K.REF_HEX))
+    if ctl then K.queue_note(S,ctl,tick,{slot=slot,made=tonumber(made),predicted=tonumber(predicted)}) end
+   end
+  end
+  return ok,what
+ end
+ local source=K.edit_source(S,slot,K.OP_QUEUE,hex,tick)
+ if K.stale_row(S,ctl,slot,index,source,tick) or (dest and K.stale_row(S,ctl,slot,dest,source,tick)) then
+  return 0,action..' stale_row'
+ end
+ local ok,what=gate.ui_replay_queue_run(slot,hex)
+ if ok==1 and what==action..'=1' and dest~=index then
+  K.queue_note(S,ctl,tick,{slot=slot,first=math.min(index,dest or index),last=dest and math.max(index,dest) or math.huge})
+ end
+ return ok,what
+end
+
+K.PARAM_REFUSAL={
+ ['SetOrderParam locked_parameter']='This order is busy. Wait until it can be edited, then try again.',
+ ['SetOrderParam rejected']='The ship did not accept the change. Check its current orders.'
+}
+-- The map can offer an active number slider on a critical order. Look up the mapped row
+-- at apply time, before the stock call. A pending slider value on one PC is never evidence.
+function K.busy_parameter(C,env,params,ship,index,key)
+ if type(params)~='function' or type(key)~='number' or index<1 or index%1~=0 then return false end
+ local list=params(ship,index)
+ if type(list)~='table' or type(list[key])~='table' or list[key].editable~=false then return false end
+ local id=env.ConvertIDTo64Bit(ship)
+ local n=tonumber(C.GetNumOrders(id))
+ if not n or index>n then return false end
+ local orders=ffi.new('Order3[?]',n)
+ if tonumber(C.GetOrders3(orders,n,id))~=n then return false end
+ local state=orders[index-1].state
+ return state~=nil and ffi.string(state)=='critical'
+end
+
 function K.order_refusal(why)
  why=tostring(why)
+ if K.PARAM_REFUSAL[why] then return K.PARAM_REFUSAL[why] end
+ if why=='owner' then return 'Multiplayer: order refused. This ship no longer belongs to your company.' end
+ if why=='RemoveOrder2 stale_row' or why=='AdjustOrder stale_row' or
+    why=='SetOrderParam stale_row' or why=='RemoveOrderListParam stale_row' then
+  return 'Multiplayer: another pilot changed this order list. Check the current orders and try again.' end
  if why:find('slot_ship',1,true) then return 'Multiplayer: a ship that a player flies takes no orders - nothing happened.' end
  if why=='queue_full' then return 'Multiplayer: too many orders at once, some were not sent - give them again for the rest.' end
  if why:find('own_points',1,true) then return 'Multiplayer: you have no company to use a coordination point for - nothing happened.' end
@@ -801,13 +1027,44 @@ K.PURCHASE_MESSAGES={
  duplicate_item='Your selection contains a duplicate item. Nothing was bought or charged.',
  library_unavailable='Could not check company blueprints or licences. Nothing was bought or charged.',
  money='Your company no longer has enough money for this purchase. Nothing was bought or charged.'}
+-- Per-player chat cooldowns. Only these fixed keys can reach the chat, never an object ID or a reason.
+-- The inventory receipt starts with K.KIND_NAME (native_gate_ui_inventory_core.lua). Its purchase includes
+-- both blueprints and licences. The length guard can also pass a capture family and a call name here.
+K.REFUSAL_KEYS={sale_refused=true,crew_refused=true,trade_refused=true,purchase_refused=true,build_refused=true,inventory_refused=true}
+function K.refusal_kind(op,what)
+ if op==0x58 or op==0x59 or op=='trade' then return 'trade_refused' end
+ if op==0x50 or op=='build' then
+  if what=='AssignHiredActor' or what=='PerformCrewExchange2' then return 'crew_refused' end
+  return 'build_refused'
+ end
+ if op==0x90 or op=='inventory' then
+  local kind=tostring(what):match('^[%w_]+')
+  if kind=='purchase' then return 'purchase_refused' end
+  if kind=='assign' or what=='PlayerInfoMenu.buttonPersonnelReplacePilot' then return 'crew_refused' end
+  if kind=='trade' or kind=='trade_part' or kind=='cancel_deal' or what=='inventory trade' or what=='cancel trade deal' then return 'trade_refused' end
+  return 'inventory_refused'
+ end
+ return 'order_refused'
+end
 function K.skipped_words(op,what)
  what=tostring(what)
  if what:find(K.FRIENDS_SHIP,1,true) then return nil end   -- a mod's doing: no menu of X4's offers it
+ if op==K.OP_QUEUE_PARAM and K.PARAM_REFUSAL[what] then return K.PARAM_REFUSAL[what] end
+ if op==K.OP_LUA_GLOBAL and what:find('^sync:') then
+  if what=='sync:changed' then return 'The coordination point or its orders have already changed.' end
+  return 'Coordination unavailable. Check the ship, its order and the waiting ships.'
+ end
+ if op==K.OP_LUA_GLOBAL and what:find('^formation:') then
+  if what=='formation:changed' then return 'The fleet formation or its captain has already changed.' end
+  if what=='formation:skill' then return 'The captain cannot use this formation.' end
+  return 'Fleet formation unavailable. Check the commander and its ships.'
+ end
  if op==0x90 then
   local reason=what:match('^purchase ([%w_]+)$')
   if reason and K.PURCHASE_MESSAGES[reason] then return K.PURCHASE_MESSAGES[reason] end
  end
+ if (op==0x58 or op==0x59) and what:match(' setting_changed$') then return nil end -- T.attach already told the pilot
+ if op==0x58 and what:match('^SetMaxBudget budget_') then return nil end
  if what:find('^offer_') then return 'That mission is not offered to you any more.' end
  if not K.WORLD_OPS[op] then return nil end
  local why='.'
@@ -2220,8 +2477,379 @@ function K.companies(p)
  end
  return R
 end
+-- Fleet shape is a single choice. The stock handlers set the commander's shape immediately
+-- and then issue five separate parameter writes for every escort and supplier. Recreate
+-- that choice from the fleet AT DELIVERY, including the defaults, on every machine.
+K.FORMATION_SCREEN='X4LAN_Formation'
+function K.formation_menu(S,p,is_slot_ship,refuse)
+ local gate,env,C=p.gate,p.env,p.C
+ local F={}
+ local function valid(shape) return type(shape)=='string' and shape:match('^[%w_%-]+$')~=nil end
+ local function ship(id,slot)
+  if S.order_owner_changed(id) or is_slot_ship(id,slot) then return end
+  local h=env.ConvertStringTo64Bit(id)
+  if C.IsComponentOperational(h) and C.IsComponentClass(h,'ship') and not C.IsComponentClass(h,'spacesuit') then return h end
+ end
+ local function allowed(pilot,shape)
+  local skill=math.floor(C.GetEntityCombinedSkill(pilot,nil,'aipilot')*15/100)
+  local count=tonumber(C.GetNumFormationShapes())
+  local forms=ffi.new('UIFormationInfo[?]',count)
+  for i=0,tonumber(C.GetFormationShapes(forms,count))-1 do
+   if ffi.string(forms[i].shape)==shape then return skill>=forms[i].requiredSkill*3 end
+  end
+  return false
+ end
+ -- Only orders actually following THIS commander. The shape starts at #3 for a supply
+ -- ship. The stock menu inspects the first order even when writing a different one.
+ local function gather(list,member,h,index,order,leader)
+  local name=ffi.string(order.orderdef)
+  if name~='Escort' and name~='SupplyFleet' then return end
+  local base=name=='Escort' and 1 or 2
+  local params=(S.menus and S.menus.world_params or env.GetOrderParams)(member,index)
+  -- Both X4 scripts fall back to this.ship.commander when the target is unset.
+  local target=params[1] and params[1].value
+  if target and target~=0 and S.decimal(target)~=leader then return end
+  list[#list+1]={id=h,index=index,base=base}
+ end
+ local function plan(leader,lua,slot)
+  local group,list,found={},{},{}
+  for _,member in ipairs(env.GetSubordinates(lua)) do
+   local id=S.decimal(member)
+   local h=ship(id,slot)
+   if not h or found[id] or id==leader or S.decimal(env.GetCommander(member))~=leader then return end
+   found[id]=true
+   group[#group+1]={id=id,h=h,member=member}
+  end
+  if #group==0 then return end
+  table.sort(group,function(a,b) return a.id<b.id end)
+  for _,m in ipairs(group) do
+   local n=tonumber(C.GetNumOrders(m.h))
+   if n>0 then
+    local orders=ffi.new('Order[?]',n)
+    if tonumber(C.GetOrders(orders,n,m.h))~=n then return end
+    for j=1,n do gather(list,m.member,m.h,j,orders[j-1],leader) end
+   end
+   local default=ffi.new('Order')
+   if C.GetDefaultOrder(default,m.h) then gather(list,m.member,m.h,'default',default,leader) end
+  end
+  return list
+ end
+ local function write(h,shape,list)
+  local info=C.SetFormationShape(h,shape)
+  if info.shape==nil or ffi.string(info.shape)~=shape then return false end
+  local values={shape,info.radius,info.rollMembers,info.rollFormation,tonumber(info.maxShipsPerLine)}
+  for _,row in ipairs(list) do
+   for k=1,5 do
+    if S.stock.SetOrderParam(row.id,row.index,row.base+k,nil,values[k])==false then return false end
+   end
+  end
+  return true
+ end
+ local function apply(slot,args,n,tick)
+  local leader,before,shape,pilot=args[3],args[4],args[5],args[6]
+  if n~=6 or args[2]~='shape' or type(leader)~='userdata' or type(pilot)~='userdata'
+     or type(before)~='string' or not valid(shape) then return false,'formation:invalid' end
+  if gate.pilot_slot_dead and gate.pilot_slot_dead(slot)==1 then return false,'formation:dead' end
+  local id=S.decimal(leader)
+  local h=ship(id,slot)
+  if not h then return false,'formation:ship' end
+  local captain,current=env.GetComponentData(leader,'assignedpilot','formation')
+  if F.tick~=tick then F.tick,F.changed=tick,{} end
+  if F.changed[id] or (current or '')~=before or shape==before or not captain
+     or S.decimal(captain)~=S.decimal(pilot) then return false,'formation:changed' end
+  if not allowed(env.ConvertIDTo64Bit(captain),shape) then return false,'formation:skill' end
+  local list=plan(id,leader,slot)
+  if not list then return false,'formation:group' end
+  F.changed[id]=true
+  local ok,done=pcall(write,h,shape,list)
+  if not ok or not done then
+   -- The engine could already have changed the leader. A partial write cannot count as a refusal.
+   gate.ui_replay_fail('ui_formation_write')
+   return false,'formation:write'
+  end
+  return true,'formation:'..id..':'..shape
+ end
+ function F.run(slot,args,n,tick)
+  local ok,done,what=pcall(apply,slot,args,n,tick)
+  if not ok then
+   p.log('UI_FORMATION_ERROR tick='..tostring(tick)..' why='..tostring(done))
+   return false,'formation:unavailable'
+  end
+  -- The leader's formation can lag its escorts. A same-frame redraw would
+  -- cache the old dropdown on both maps indefinitely. Never delay simulation.
+  if S.menus then
+   local function visible()
+    local _,current=env.GetComponentData(args[3],'assignedpilot','formation')
+    return current==args[5]
+   end
+   pcall(S.menus.wait,{name='formation',landed=false,redraw='MapMenu',after=done and visible or nil,keep=3})
+  end
+  return done,what
+ end
+ local function capture(leader,shape)
+  if S.replaying or gate.ui_replay_local()~=1 or not valid(shape) then return 'unavailable' end
+  local lua=env.ConvertStringToLuaID(S.decimal(leader))
+  local pilot,before=env.GetComponentData(lua,'assignedpilot','formation')
+  if not pilot then return 'no_pilot' end
+  if before==shape then return end
+  local person=env.ConvertStringToLuaID(S.decimal(pilot))
+  local hex,why=K.encode_call({K.FORMATION_SCREEN,'shape',lua,before or '',shape,person},6,S.ctx,K.EVENT_FIT-1)
+  if not hex then return why end
+  if gate.ui_replay_push(K.OP_LUA_GLOBAL,byte_hex(1)..hex)~=1 then return 'native' end
+  S.captured=S.captured+1
+ end
+ local function submit(id,shape)
+  if shape==nil then return end
+  local ok,why=pcall(capture,id,shape)
+  if not ok or why then
+   refuse('formation',why)
+   S.say('Could not send this fleet formation. Check the ship and its captain.')
+  end
+ end
+ function F.wrap()
+  if F.map and F.interact then return end
+  for _,m in ipairs(p.menus() or {}) do
+   if type(m)=='table' and m.name=='MapMenu' and not F.map and type(m.dropdownBehaviourFormation)=='function' then
+    m.dropdownBehaviourFormation=function(_,shape)
+     m.noupdate=false
+     submit(m.infoSubmenuObject,shape)
+    end
+    F.map=m
+    S.unblocked['MapMenu.dropdownBehaviourFormation']=true
+   elseif type(m)=='table' and m.name=='InteractMenu' and not F.interact and type(m.buttonFormationShape)=='function' then
+    m.buttonFormationShape=function(shape)
+     submit(m.componentSlot and m.componentSlot.component,shape)
+     if m.onCloseElement then m.onCloseElement('close') end
+    end
+    F.interact=m
+    S.unblocked['InteractMenu.buttonFormationShape']=true
+   end
+  end
+ end
+ return F
+end
+-- The ten public coordination points belong to the shared company. An
+-- order-owned point has a different lifetime and is never a numbered point.
+function K.coordination_menu(S,p,is_slot_ship)
+ local C,env,gate=p.C,p.env,p.gate
+ local U={edits={},visible={}}
+ local eligible={Wait=true,MoveWait=true,DockAndWait=true}
+ local function num(v,min,max)
+  return type(v)=='number' and v>=min and v<=max and v%1==0
+ end
+ local function point(h,index)
+  local v=ffi.new('SyncPointInfo2')
+  if not C.GetSyncPointInfo2(h,index,v) then return 0 end
+  if v.owningcontrollable~=0 or not num(tonumber(v.id),1,10) then return nil end
+  return tonumber(v.id)
+ end
+ local function order(h,index)
+  local n=tonumber(C.GetNumOrders(h))
+  if not num(index,1,n) then return end
+  local list=ffi.new('Order3[?]',n)
+  if tonumber(C.GetOrders3(list,n,h))~=n then return end
+  local o=list[index-1]
+  local def=ffi.string(o.orderdef)
+  if o.enabled and o.isinfinite and eligible[def] then return def,point(h,index) end
+ end
+ local function counts(id)
+  return tonumber(C.GetNumObjectsWithSyncPoint(id,false)),tonumber(C.GetNumObjectsWithSyncPoint(id,true)),
+         C.GetSyncPointAutoRelease(id,true),C.GetSyncPointAutoRelease(id,false)
+ end
+ local function apply(slot,args,n,tick,source)
+  if gate.pilot_slot_dead and gate.pilot_slot_dead(slot)==1 then return false,'sync:dead' end
+  local kind,id=args[2],args[3]
+  local function recent(k) return K.remaining(U.edits,k,source,tick)~=nil end
+  local function mark(k) K.edit_frame(U.edits,tick,true)[k]=true end
+  if kind=='set' then
+   local ship,idx,def,old=args[4],args[5],args[6],args[7]
+   if n~=7 or type(ship)~='userdata' or not num(idx,1,65535) or not eligible[def]
+      or not num(id,0,10) or not num(old,0,10) or old==id then return false,'sync:invalid' end
+   local ctl=S.decimal(ship)
+   if S.order_owner_changed(ctl) or is_slot_ship(ctl,slot) then
+    return false,'sync:ship'
+   end
+   local h=env.ConvertStringTo64Bit(ctl)
+   if not C.IsComponentOperational(h) or not C.IsComponentClass(h,'ship')
+      or C.IsComponentClass(h,'spacesuit') then return false,'sync:ship' end
+   local key=ctl..'/'..idx
+   local name,before=order(h,idx)
+   if before~=old or name~=def or recent(key) or K.stale_row(S,ctl,slot,idx,source,tick)
+      or old>0 and recent('released'..old) or id>0 and recent('released'..id) then return false,'sync:changed' end
+   if id==0 then
+    C.RemoveOrderSyncPointID(h,idx)
+   elseif not C.SetOrderSyncPointID(h,idx,id,true) or not C.SetOrderSyncPointID(h,idx,id,false) then
+    return false,'sync:rejected'
+   end
+   mark(key)
+   if old>0 then mark('group'..old) end
+   if id>0 then mark('group'..id) end
+   return true,'sync:set:'..ctl..':'..idx..':'..id
+  end
+  if not num(id,1,10) or (kind~='auto' and kind~='release')
+     or n~=(kind=='auto' and 8 or 7) then return false,'sync:invalid' end
+  local members,reached,all,any=counts(id)
+  if members<=0 or args[4]~=members or args[6]~=all or args[7]~=any
+     or recent('group'..id) or recent('released'..id) then return false,'sync:changed' end
+  if kind=='auto' then
+   local value=args[8]
+   if type(value)~='boolean' or value==all and not any then return false,'sync:changed' end
+   C.SetSyncPointAutoRelease(id,value,false)
+   mark('group'..id)
+   return true,'sync:auto:'..id..':'..(value and 1 or 0)
+  end
+  if reached<1 or args[5]~=reached then return false,'sync:changed' end
+  C.ReleaseOrderSyncPoint(id)
+  mark('released'..id)
+  return true,'sync:release:'..id
+ end
+ function U.run(slot,args,n,tick,source)
+  local ok,done,what=pcall(apply,slot,args,n,tick,source)
+  if not ok then
+   p.log('UI_COORDINATION_ERROR tick='..tostring(tick)..' why='..tostring(done))
+   return false,'sync:unavailable'
+  end
+  if S.menus then
+   pcall(S.menus.wait,{name='coordination',landed=false,redraw='MapMenu',
+    after=function() return S.menus.tick>tick end,keep=3})
+  end
+  return done,what
+ end
+ local function submit(args)
+  if S.replaying or gate.ui_replay_local()~=1 then return false end
+  local hex=K.encode_call(args,#args,S.ctx,K.EVENT_FIT-1)
+  if not hex or gate.ui_replay_push(K.OP_LUA_GLOBAL,byte_hex(1)..hex)~=1 then return false end
+  S.captured=S.captured+1
+  return true
+ end
+ local function capture(fn,...)
+  local ok,sent=pcall(fn,...)
+  if not ok or not sent then
+   if not ok then p.log('UI_COORDINATION_CLICK reason='..tostring(sent)) end
+   S.say('Could not send this coordination order. Check the ship and the selected point.')
+   return 0
+  end
+ end
+ local function set(m,index,id,side)
+  if not num(index,1,65535) or not num(id,0,10) then return end
+  local obj=m.infoSubmenuObject
+  if not obj or not m.isInfoModeValidFor(obj,'orderqueue') then return end
+  local page=m.infoTableData[side or 'left']
+  local entry=page and page.orders and page.orders[index]
+  local ctl=S.decimal(obj)
+  local def,before=order(env.ConvertStringTo64Bit(ctl),index)
+  if not entry or not def or not before or before==id or entry.orderdef~=def or not entry.isinfinite
+     or (entry.hasSyncPoint and tonumber(entry.syncPointInfo.id) or 0)~=before then return end
+  if not entry.x4lan_order or entry.x4lan_ctl~=ctl or C.GetOrderID(obj,index)~=entry.x4lan_order then return end
+  return submit({K.SYNC_SCREEN,'set',id,env.ConvertStringToLuaID(ctl),index,def,before})
+ end
+ local function group(mode,id,checked)
+  if not num(id,1,10) then return end
+  local total,reached,all,any=counts(id)
+  if total<1 or mode=='release' and reached==0 then return end
+  local args={K.SYNC_SCREEN,mode,id,total,reached,all,any}
+  if mode=='auto' then
+   if type(checked)~='boolean' then return end
+   args[8]=checked
+  end
+  return submit(args)
+ end
+ -- The two auto-release checkboxes call C directly from anonymous closures.
+ -- Replace the handlers while the frame is built, before X4 binds the cells.
+ local function bind(m,frame,side)
+  local page=m.infoTableData and m.infoTableData[side]
+  local orders=page and page.orders or {}
+  local visible={}
+  U.visible[side]=visible
+  for index,entry in ipairs(orders) do
+   if eligible[entry.orderdef] and entry.isinfinite then
+    entry.x4lan_order=C.GetOrderID(m.infoSubmenuObject,index)
+    entry.x4lan_ctl=S.decimal(m.infoSubmenuObject)
+   end
+  end
+  for _,widget in ipairs(frame.content or {}) do
+   for _,row in ipairs(widget.rows or {}) do
+    local tag=row.rowdata
+    if type(tag)=='table' and tag[3]=='syncoption' and row[5] and row[5].handlers
+       and row[5].handlers.onDropDownConfirmed and not row[5].x4lan_bound then
+     -- Stock drops the side when forwarding this particular button.
+     row[5].handlers.onDropDownConfirmed=function(_,id) return m.dropdownNewSyncPoint(tag[1],id,side) end
+     row[5].x4lan_bound=true
+    elseif type(tag)=='table' and (tag[1]=='syncrelease' or tag[3]=='syncpointreleasesetting') then
+     local point_id
+     if tag[1]=='syncrelease' then
+      point_id=tag[2]
+      visible[point_id]=tonumber(C.GetNumObjectsWithSyncPoint(point_id,true))
+     else
+      local item=orders[tag[1]]
+      local info=item and item.syncPointInfo
+      if info and info.owningcontrollable==0 then point_id=tonumber(info.id) end
+     end
+     for _,cell in ipairs(row) do
+      if cell.handlers and cell.handlers.onClick then
+       cell.handlers.onClick=function(_,value) return capture(group,'auto',point_id,value) end
+      end
+     end
+    end
+   end
+  end
+ end
+ -- Reaching a point need not change the order definition or queue length.
+ -- Observe only points whose rows are already open. No world writes here.
+ function U.arrivals()
+  local m=U.map
+  if not (m and m.shown and m.infoMode and S.menus) then return end
+  for side,points in pairs(U.visible) do
+   local shown=side=='left' and m.infoTableMode=='info' or side=='right' and m.searchTableMode=='info'
+   if shown and (m.infoMode[side]=='orderqueue' or m.infoMode[side]=='orderqueue_advanced') then
+    for id,prior in pairs(points) do
+     local reached=tonumber(C.GetNumObjectsWithSyncPoint(id,true))
+     if prior~=reached then
+      points[id]=reached
+      S.menus.redraw({redraw='MapMenu'})
+     end
+    end
+   end
+  end
+ end
+ function U.wrap()
+  if U.map and U.interact then return end
+  for _,m in ipairs(p.menus() or {}) do
+   if type(m)=='table' and m.name=='MapMenu' and not U.map and type(m.createOrderQueue)=='function'
+      and type(m.dropdownNewSyncPoint)=='function' and type(m.buttonReleaseSyncPoint)=='function' then
+    local create=m.createOrderQueue
+    m.createOrderQueue=function(frame,mode,side,...)
+     local out=K.held(env,create,frame,mode,side,...)
+     if not out[1] then error(out[2],0) end
+     bind(m,frame,side)
+     return unpack(out,2,out.n)
+    end
+    m.dropdownNewSyncPoint=function(idx,value,side)
+     m.noupdate=false
+     return capture(set,m,idx,tonumber(value),side or 'left')
+    end
+    m.buttonRemoveOrderSyncPoint=function(idx,side) return capture(set,m,idx,0,side) end
+    m.buttonReleaseSyncPoint=function(info) return capture(group,'release',info and tonumber(info.id)) end
+    U.map=m
+    S.unblocked['MapMenu.dropdownNewSyncPoint']=true
+    S.unblocked['MapMenu.buttonRemoveOrderSyncPoint']=true
+    S.unblocked['MapMenu.buttonReleaseSyncPoint']=true
+   elseif type(m)=='table' and m.name=='InteractMenu' and not U.interact and type(m.buttonTriggerSyncPoint)=='function' then
+    m.buttonTriggerSyncPoint=function()
+     local status=capture(group,'release',not m.syncpointorder and tonumber(m.syncpoint) or nil)
+     if m.onCloseElement then m.onCloseElement('close') end
+     return status
+    end
+    U.interact=m
+    S.unblocked['InteractMenu.buttonTriggerSyncPoint']=true
+   end
+  end
+ end
+ return U
+end
 function K.session(p)
  local gate,C,env,log,mask=p.gate,p.C,p.env,p.log,p.mask
+ local raw_order_params=env.GetOrderParams
  K.cover_restricted(env,log)
  if p.previews~=true then K.previews_off(env,log) end
  local S={replaying=false,captured=0,refused=0,applied=0,ui_only=0,unblocked=K.unblocked(mask),ops={},extras={},parts={}}   -- ops, extras: other cores' parts
@@ -2275,10 +2903,9 @@ function K.session(p)
  end
  S.ctx=ctx
  -- No refusal without a word (29 Dec 2026: 78 orders of a player on foot were skipped and the game said nothing): what is
- -- refused of this client's own player is one plain chat line, at most one a minute (p.say: the probe's ticklog.urgent,
- -- CHAT_URGENT kind=order_refused), beside the rows; never a banner.
- function S.say(text)
-  if p.say and text then pcall(p.say,'order_refused',(tostring(text):gsub('^Multiplayer: %l',function(m) return m:sub(-1):upper() end))) end
+ -- refused of this client's own player is one plain chat line per kind per minute (p.say: ticklog.urgent).
+ function S.say(text,kind)
+  if p.say and text then pcall(p.say,K.REFUSAL_KEYS[kind] and kind or 'order_refused',(tostring(text):gsub('^Multiplayer: %l',function(m) return m:sub(-1):upper() end))) end
  end
  -- An order of this client's player that did nothing: its info line, at most every K.GUARD_NOTICE_TICKS ticks.
  local order_told
@@ -2288,7 +2915,8 @@ function K.session(p)
   local tick=S.tick or 0
   if not p.notify or (order_told and tick-order_told<K.GUARD_NOTICE_TICKS) then return end
   order_told=tick
-  pcall(p.notify,K.order_refusal(why));S.say(K.order_refusal(why))
+  pcall(p.notify,K.order_refusal(why))
+  if not K.PARAM_REFUSAL[why] then S.say(K.order_refusal(why)) end -- apply_one sends the precise line once
  end
  -- A refusal for length of any family (the cores call it: R.tell_length): counted, and its player's line at most every
  -- K.GUARD_NOTICE_TICKS ticks.
@@ -2303,7 +2931,7 @@ function K.session(p)
   local tick=S.tick or 0
   if not p.notify or (length_told and tick-length_told<K.GUARD_NOTICE_TICKS) then return end
   length_told=tick
-  pcall(p.notify,K.length_refusal(family,what));S.say(K.length_refusal(family,what))
+  pcall(p.notify,K.length_refusal(family,what));S.say(K.length_refusal(family,what),K.refusal_kind(family,what))
  end
  function S.length_status()
   local out={}
@@ -2852,6 +3480,19 @@ function K.session(p)
   log('UI_ORDER_OWNER tick='..tostring(tick)..' slot='..tostring(slot)..' ship='..text..' op='..tostring(op)..
    ' noted='..tostring(okn and noted or 'error'))
  end
+ -- A sale can land after the click and before this replay. A sold ship still
+ -- resolves (the buyer flies it to recycling). Check the controllable only:
+ -- a destination or attack target may of course belong to somebody else.
+ -- In separate companies the existing faction scope decides who may act.
+ function S.order_owner_changed(runtime)
+  return p.coop and S.companies.faction_of(runtime)~='player'
+ end
+ if p.coop and p.mpp and queue and events and orders and p.menus and stock.SetOrderParam and stock.AddUITriggeredEvent then
+  S.formation=K.formation_menu(S,p,is_slot_ship,refuse)
+  S.formation.wrap()
+  S.sync_points=K.coordination_menu(S,p,is_slot_ship)
+  S.sync_points.wrap()
+ end
  -- One due event; ok, what happened. A reference that is gone is the same on every client, a refusal too.
  local function run_one(slot,op,hex,tick)
   if S.ops[op] then return S.ops[op](slot,hex,tick) end   -- another core's op (native_gate_ui_build_core.lua: 0x50)
@@ -2866,6 +3507,7 @@ function K.session(p)
    end
    local no=order_refused(args[1],slot)
    if no then return false,no end
+   if S.order_owner_changed(id_text(args[1])) then return false,'owner' end
    local ok,result=pcall(stock.CreateOrder,unpack(args,1,n))
    if ok then S.order_owner(slot,args[1],op,tick) end
    return ok,ok and 'order='..tostring(args[2]) or tostring(result)
@@ -2875,15 +3517,20 @@ function K.session(p)
    if not runtime then return false,why end
    local no=order_refused(runtime,slot)
    if no then return false,no end
+   if S.order_owner_changed(runtime) then return false,'owner' end
    local id=env.ConvertStringTo64Bit(runtime)
    S.order_owner(slot,runtime,op,tick)
-   if op==K.OP_ORDERS_CLEAR then return pcall(C.RemoveAllOrders,id),'clear' end
-   local flags=tonumber(hex:sub(K.REF_HEX+1,K.REF_HEX+2),16)
-   return pcall(C.RemoveAllOrders2,id,flags%2==1,flags>=2),'clear2'
+   local flags=op==K.OP_ORDERS_CLEAR2 and tonumber(hex:sub(K.REF_HEX+1,K.REF_HEX+2),16)
+   return K.queue_clear(S,C,slot,runtime,id,flags,tick,p.coop)
   end
   -- The queue editor's FFI calls run natively (index mapping, X4's answer); its Lua parameters here, mapped the same way.
   if op==K.OP_QUEUE then
-   local ok,what=gate.ui_replay_queue_run(slot,hex)
+   -- Stock queue records start with hook, two-byte sequence, then the controllable reference.
+   if p.coop and #hex>=6+K.REF_HEX then
+    local ctl=gate.ui_replay_resolve(hex:sub(7,6+K.REF_HEX))
+    if ctl and S.order_owner_changed(ctl) then return false,'owner' end
+   end
+   local ok,what=K.queue_apply(S,gate,slot,hex,tick)
    return ok==1,what
   end
   if op==K.OP_LUA_GLOBAL then
@@ -2896,6 +3543,14 @@ function K.session(p)
    end
    local own_word=K.said_by_1(slot,name,args,n)
    if own_word then args[4],n=nil,3 end
+   if name=='AddUITriggeredEvent' and args[1]==K.SYNC_SCREEN then
+    if not S.sync_points then return false,'sync:disabled' end
+    return S.sync_points.run(slot,args,n,tick,K.edit_source(S,slot,op,hex,tick))
+   end
+   if name=='AddUITriggeredEvent' and args[1]==K.FORMATION_SCREEN then
+    if not S.formation then return false,'formation:disabled' end
+    return S.formation.run(slot,args,n,tick)
+   end
    if name=='AddUITriggeredEvent' and args[1]==K.MOD_SCREEN then   -- the options of mods: ours alone
     if not S.mod_options then return false,'mod_options_off' end
     return S.mod_options.run(slot,args,n,tick)
@@ -3089,6 +3744,7 @@ function K.session(p)
    return ok,ok and name..'('..tostring(args[1])..')' or tostring(result)
   end
   if op==K.OP_QUEUE_PARAM or op==K.OP_QUEUE_LIST then
+   local source=K.edit_source(S,slot,op,hex,tick)
    local args,n=K.decode_call(hex,ctx)
    if not args then
     if n=='mismatch' then gate.ui_replay_fail('ui_ref_mismatch') elseif n~='gone' then gate.ui_replay_fail('ui_lua_decode') end
@@ -3098,6 +3754,7 @@ function K.session(p)
    if op==K.OP_QUEUE_LIST and n==2 and type(args[1])=='number' then
     local no=order_refused(args[2],slot)
     if no then return false,no end
+    if S.order_owner_changed(id_text(args[2])) then return false,'owner' end
     local ok,result=pcall(stock.CopyDefaultOrderParamsForPlanning,args[2])
     return ok,ok and 'CopyDefaultOrderParamsForPlanning' or tostring(result)
    end
@@ -3106,13 +3763,30 @@ function K.session(p)
    for i=2,n do call[i-1]=args[i] end
    local no=order_refused(call[1],slot)
    if no then return false,no end
+   if S.order_owner_changed(id_text(call[1])) then return false,'owner' end
    -- The order a parameter belongs to is an index of the queue (mapped to where X4 put that create) or one of X4's
    -- words for the orders outside the queue ('default', 'planneddefault': the behaviour page's order). A word stays
    -- as it is: mapped like an index it became 0, the parameter went nowhere and the planned behaviour's confirm
    -- failed for want of it (17 Nov, action_tests.py orders: Patrol as the default order).
-   if type(call[2])=='number' then call[2]=gate.ui_replay_queue_index(slot,decimal(call[1]),call[2],args[1]) end
    local name=op==K.OP_QUEUE_PARAM and 'SetOrderParam' or 'RemoveOrderListParam'
+   if type(call[2])=='number' then
+    local ctl,index=decimal(call[1]),call[2]
+    call[2]=gate.ui_replay_queue_index(slot,ctl,index,args[1])
+    if p.coop and K.stale_row(S,ctl,slot,call[2],source,tick,index) then return false,name..' stale_row' end
+    if p.coop and op==K.OP_QUEUE_PARAM then
+     local read,busy=pcall(K.busy_parameter,C,env,raw_order_params,call[1],call[2],call[3])
+     if read and busy then return false,'SetOrderParam locked_parameter' end
+    end
+   end
    local ok,result=pcall(stock[name],unpack(call,1,n-1))
+   -- A remote edit can leave the same active order at the same queue index.
+   -- The open map's usual count and status check cannot see its new target.
+   if ok and result==false and p.coop and op==K.OP_QUEUE_PARAM and type(call[2])=='number' then
+    return false,'SetOrderParam rejected'
+   end
+   if ok and result~=false and p.coop and type(call[2])=='number' and S.menus then
+    pcall(S.menus.order_changed,slot,call[1],tick)
+   end
    return ok,ok and name..'@'..tostring(call[2]) or tostring(result)
   end
   gate.ui_replay_fail('ui_lua_op')
@@ -3663,7 +4337,7 @@ function K.session(p)
    if S.menus then S.menus.applied(tonumber(slot),tonumber(op),ok,what,tick) end   -- this client's menus catch up (X4LAN_UI_MENUS)
    if tonumber(slot)==(p.own_slot or 1) then
     if not ok and K.ORDER_OPS[tonumber(op)] then S.tell_order(what) end
-    if not ok and not S.split_apart then S.say(K.skipped_words(tonumber(op),what)) end   -- out of sync: that has its own line
+    if not ok and not S.split_apart then S.say(K.skipped_words(tonumber(op),what),K.refusal_kind(tonumber(op),what)) end   -- out of sync: that has its own line
     if tonumber(op)==K.OP_QUEUE_PARAM or tonumber(op)==K.OP_QUEUE_LIST then S.params_applied=(S.params_applied or 0)+1 end
    end
  end
@@ -3725,7 +4399,7 @@ function K.session(p)
      -- the record is refused; bypass and replaying stay as set for the records that follow
      log(string.format('UI_REPLAY_APPLIED tick=%d slot=%s op=%s result=refused what=error',tick,slot,op))
      gate.ui_replay_bypass(1);S.replaying=true
-     if tonumber(slot)==(p.own_slot or 1) and not S.split_apart then S.say(K.skipped_words(tonumber(op),'error')) end
+     if tonumber(slot)==(p.own_slot or 1) and not S.split_apart then S.say(K.skipped_words(tonumber(op),'error'),K.refusal_kind(tonumber(op),'error')) end
     end
     split=refs and S.split_state() or split
     if refs and split and split.refs>refs then
@@ -3739,13 +4413,14 @@ function K.session(p)
  -- The input section (every client stages every slot's; the proposal is this client's own).
  function S.section()
   return {
-   apply=function(_,inputs)
+   apply=function(tick,inputs)
     local staged=0
     for slot=1,#inputs do
      local payload=inputs[slot]
      if payload and payload~='' then
       local ok,why=gate.ui_replay_stage(slot,payload)
       assert(ok==1,'ui replay section refused slot='..slot..' why='..tostring(why))
+      if p.coop then K.stage_edits(S,slot,tick,payload) end
       staged=staged+1
      end
     end
@@ -4608,6 +5283,7 @@ function K.session(p)
   if S.wraps_idle then S.light_steps=(S.light_steps or 0)+1 end
   if tick<=60 or tick%15==0 then
    if S.wrap_hire_menus then S.wrap_hire_menus() end   -- the conversation family's hire scope, once each menu exists
+   if S.trade and S.trade.wrap_budget then S.trade.wrap_budget() end
    if p.previews~=true and p.menus and not S.preview_icon then   -- the Encyclopedia's icon in its preview's place (K.previews_off)
     S.preview_icon=K.preview_menus(p.menus)
     if S.preview_icon then log('UI_PREVIEW_ICON menu=EncyclopediaMenu') end
@@ -4620,12 +5296,15 @@ function K.session(p)
    S.wrap_spread()
    if S.order_drag then S.order_drag.wrap() end
    if S.course_menus then S.course_menus.wrap() end   -- Plot course to a place: the menus' toggle as X4 has it
+   if S.formation then S.formation.wrap() end
+   if S.sync_points then S.sync_points.wrap() end
    if S.order_page then S.order_page.wrap() end   -- the map's orders page across the input delay
   end
   S.apply(tick)
   if S.split then S.split('u_apply') end
   if S.mod_options then S.mod_options.frame(tick) end
   if S.mod_answers then S.mod_answers.frame(tick) end
+  if S.sync_points and tick%10==0 then pcall(S.sync_points.arrivals) end
   if S.menus then S.menus.frame(tick) end
   S.talk_click(tick)
   S.fast_travel(tick)
@@ -12658,6 +13337,12 @@ function K.script(plan,start,tools)
     return table.concat(parts,' ') end
   elseif op=='library_look' then call=function()
     local env,C=tools.env,tools.C
+    if e[4] and e[5] then
+     local library,count=X4LAN_UI_INVENTORY_CORE.blueprint_library(tools.ffi,C)
+     if not library then return 'library=unavailable why='..tostring(count or 'read') end
+     return 'blueprints='..count..' first='..(library[e[4]] and 1 or 0)..' second='..(library[e[5]] and 1 or 0)..
+      ' money='..tostring(env.GetPlayerMoney())
+    end
     pcall(tools.ffi.cdef,'uint32_t GetNumBlueprints(const char* set, const char* category, const char* macroname);')
     local held=0
     for _,licence in ipairs(env.GetOwnLicences(e[3]) or {}) do if env.HasLicence('player',licence.type,e[3]) then held=held+1 end end
@@ -12788,6 +13473,30 @@ T.SUBJECT={AddTradeToShipQueue=2,TransferPlayerMoneyTo=2,TransferMoneyToPlayer=2
 T.SIGNALS={docked_player_trade_added=true}
 T.BUY,T.SELL,T.MISSION,T.EXCHANGE=1,2,4,8
 T.STATUS_TICKS=120
+T.SETTINGS={SetContainerWarePriceOverride='price',ClearContainerWarePriceOverride='price',
+ SetContainerStockLimitOverride='stock',ClearContainerStockLimitOverride='stock'}
+-- ui_trade/c_shared.h hooks 1..6. The stock overview removes an offer by clearing the limit
+-- and disabling it. Its slider sets the limit and enables it. Both calls edit the SAME offer.
+T.OFFER_SETTINGS={'SetContainerWareIsBuyable','SetContainerWareIsSellable','SetContainerBuyLimitOverride',
+ 'SetContainerSellLimitOverride','ClearContainerBuyLimitOverride','ClearContainerSellLimitOverride'}
+function T.offer_edit(R,slot,subject,hook,hex,source,tick)
+ -- ui_trade_subject has already validated this Is... event and resolved the container.
+ local at=3+K.REF_HEX
+ local n=tonumber(hex:sub(at,at+1),16)
+ local ware=K.hex2bin(hex:sub(at+2,at+1+n*2))
+ local key=subject..'/'..ware..(hook%2==1 and '/buy_offer' or '/sell_offer')
+ return K.exclusive_edit(R.settings,key,slot,nil,source,tick)
+end
+-- Two open logical overviews can both commit an edit before either one sees the result.
+-- A buy price, a sell price and a storage allocation are independent even for the same ware.
+function T.station_edit(R,env,slot,name,args,source,tick)
+ local id=T.id_text(env,args[1])
+ if not id then return nil,'setting_unknown' end
+ local field=T.SETTINGS[name]=='stock' and 'stock' or (args[3] and 'buy' or 'sell')
+ local key=id..'/'..args[2]..'/'..field
+ local value=args[field=='stock' and 3 or 4] or 'auto'
+ return K.exclusive_edit(R.settings,key,slot,value,source,tick)
+end
 -- The account calls of the stock menus (the station overview's account node, the map's Account Management, the player
 -- information's Account Management: SetMaxBudget, SetMinBudget, then TransferPlayerMoneyTo or TransferMoneyToPlayer). A
 -- money transfer of this client's own player that was refused (at the click: not sent; at the apply: skipped on every
@@ -12797,6 +13506,18 @@ T.MONEY={TransferPlayerMoneyTo=true,TransferMoneyToPlayer=true,SetMinBudget=true
 T.MONEY_NOTICE_TICKS=90
 function T.money_refusal(why)
  why=tostring(why)
+ if why:find('budget_changed',1,true) or why:find('budget_reached',1,true) then
+  return 'Multiplayer: the station balance changed. No money or budget limits were changed by your request. Check the balance and try again.'
+ end
+ if why:find('budget_invalid',1,true) then
+  return 'Multiplayer: the station budget could not be verified. No money or budget limits were changed.'
+ end
+ if why:find('budget_failed',1,true) then
+  return 'Multiplayer: X4 declined the transfer. No budget limits were changed.'
+ end
+ if why:find('budget_error',1,true) then
+  return 'Multiplayer: X4 could not complete the station budget change. Check the account and its limits.'
+ end
  if why:find('insufficient_funds source=station',1,true) then
   return 'Multiplayer: not enough money left in that account. Nothing was withdrawn. Check the balance and try again.'
  end
@@ -12817,7 +13538,7 @@ function T.money_refusal(why)
 end
 -- The map can withdraw with a negative TransferPlayerMoneyTo. Stock silently clamps an overdraft
 -- to the remaining funds. Read the actual payer again in apply order, after the previous slot paid.
-function T.check_balance(gate,env,slot,name,args)
+function T.check_balance(gate,env,slot,name,args,shared_wallet)
  local amount=tonumber(args[1])
  if not amount then return 'balance_unavailable' end
  if name=='TransferMoneyToPlayer' then amount=-amount end
@@ -12829,13 +13550,90 @@ function T.check_balance(gate,env,slot,name,args)
   available=tonumber((env.GetComponentData(id,'money')))
  else
   source='company'
-  local cents=tonumber((gate.ui_trade_money(slot)))
-  available=cents and cents/100
+  if shared_wallet then
+   -- The build family may be enabled without the faction accounts of trade.
+   available=tonumber((shared_wallet()))
+  else
+   local cents=tonumber((gate.ui_trade_money(slot)))
+   available=cents and cents/100
+  end
  end
- if not available then return 'balance_unavailable' end
+ if not available or available~=available or math.abs(available)==math.huge then return 'balance_unavailable' end
  if available<math.abs(amount) then
   return 'insufficient_funds source='..source..' requested='..math.abs(amount)..' available='..available
  end
+end
+-- Only the two station overview buttons set a final balance. The map can emit
+-- the same three calls for a relative transfer. Keep its ordinary events intact.
+-- 09 ff: SetMaxBudget with a marker outside the Lua argument count range, then
+-- a portable Lua ID, maximum, minimum (target), balance at Confirm and signed change.
+T.BUDGET='ff'
+local function budget_cents(amount)
+ if type(amount)~='number' or not (amount>=0 and amount*100<2^53) then return end
+ local n=math.floor(amount*100)
+ if amount*100-n>=0.5 then n=n+1 end
+ -- Allow floating point noise from adding production, supply and trade estimates.
+ if math.abs(amount-n/100)<=math.max(1e-8,amount*1e-15) then return n end
+end
+local function budget_text(n)
+ return string.format(n%100==0 and '%.0f' or '%.2f',n/100)
+end
+local function budget_balance(p,station)
+ local id=assert(T.id_text(p.env,station))
+ assert(p.C.IsComponentClass(p.env.ConvertStringTo64Bit(id),'station'))
+ local value,owned=p.env.GetComponentData(station,'money','isplayerowned')
+ assert(owned)
+ return assert(budget_cents(tonumber(value))),tonumber(value)
+end
+local function budget_amounts(args)
+ local maximum,target,before,delta=args[2],args[3],args[4],args[5]
+ local start,finish=budget_cents(before),budget_cents(target)
+ if not start or not finish or maximum~=target*3/2 or maximum*100>=2^53 or delta~=target-before then return end
+ return start,finish
+end
+-- The stock callback reads the current balance at the click, not when it
+-- first drew its slider. No step runs between that read and the end of the click.
+function T.budget_capture(p,click)
+ local high,low,pay=click[1],click[2],click[3]
+ if #click~=3 or high.name~='SetMaxBudget' or low.name~='SetMinBudget' or
+   (pay.name~='TransferPlayerMoneyTo' and pay.name~='TransferMoneyToPlayer') then return end
+ local id=assert(T.id_text(p.env,click.station))
+ for _,call in ipairs(click) do
+  if call.n~=2 or T.id_text(p.env,call[T.SUBJECT[call.name]])~=id then return end
+ end
+ local station=p.env.ConvertStringToLuaID(id)
+ if type(pay[1])~='number' or pay[1]<0 then return end
+ local _,before=budget_balance(p,station)
+ local delta=pay.name=='TransferPlayerMoneyTo' and pay[1] or -pay[1]
+ local args={station,high[2],low[2],before,delta}
+ if budget_amounts(args) then return args end
+end
+function T.check_budget(p,stock,slot,args)
+ local before,target=budget_amounts(args)
+ if not before then return 'budget_invalid' end
+ local current=budget_balance(p,args[1])
+ local details=' station='..T.id_text(p.env,args[1])..' before='..budget_text(before)..' target='..budget_text(target)
+ if current~=before then
+  return (current==target and 'budget_reached' or 'budget_changed')..details..' current='..budget_text(current)
+ end
+ local pay=target>before and 'TransferPlayerMoneyTo' or 'TransferMoneyToPlayer'
+ if type(stock.SetMaxBudget)~='function' or type(stock.SetMinBudget)~='function' or type(stock[pay])~='function' then return 'budget_invalid' end
+ local amount=math.abs(target-before)/100
+ local why=T.check_balance(p.gate,p.env,slot,pay,{amount,args[1]})
+ if why then return why end
+ return nil,{pay=stock[pay],amount=amount,before=before,target=target,details=details}
+end
+local function apply_budget(p,stock,args,plan)
+ -- A declined transfer must leave both limits alone. A fresh confirmation
+ -- of the current balance is a valid limits-only edit.
+ if plan.amount>0 then
+  local result=plan.pay(plan.amount,args[1])
+  local paid=budget_balance(p,args[1])
+  if paid==plan.before then return false end
+  assert(result~=false and paid==plan.target)
+ end
+ assert(stock.SetMaxBudget(args[1],args[2])~=false)
+ assert(stock.SetMinBudget(args[1],args[3])~=false)
 end
 T.SCRIPT_OPS={trade_to_ship=true,trade_from_ship=true,trade_loop=true,trade_buy=true,trade_sell=true,trade_price=true,trade_budget=true,trade_look=true,
  trade_exchange=true,exchange_look=true,exchange_vcargo=true}
@@ -12866,31 +13664,41 @@ local function trade_matches(list,ware,kind,mission)
  end
  return out
 end
+-- A local exchange menu can outlive X4's one cached pair of containers. Keep
+-- just the identity of the list that the player used, never a quoted quantity.
+local function listed_offer(env,list,want,station,source)
+ for _,entry in ipairs(trade_items(list)) do
+  if T.id_text(env,entry.id)==want then
+   local kind=entry.isbuyoffer and T.BUY or entry.isselloffer and T.SELL
+   if not kind or type(entry.ware)~='string' then return nil,'offer' end
+   local mission=entry.ismissionoffer and true or false
+   local same,at=trade_matches(list,entry.ware,kind,mission),nil
+   for i,m in ipairs(same) do if T.id_text(env,m.id)==want then at=i end end
+   if not at or #same>255 then return nil,'offer' end
+   return {s=station,w=entry.ware,c=kind+(mission and T.MISSION or 0)+source*T.EXCHANGE+16*at+4096*#same}
+  end
+ end
+end
 -- A trade offer is no component (report 7c): its portable reference is the station (a component reference), the ware, buy
 -- or sell, the mission flag, the list it is in (the station's own, or the ware exchange between the trading ship and the
 -- station), its place among the matching offers of that list and how many there are: {s=station, w=ware, c=code}. Nil and
 -- why when the offer is not in either list.
-function T.offer_ref(env,offer,ship)
- local ok,td=pcall(env.GetTradeData,offer)
- if not ok or type(td)~='table' or td.station==nil then return nil,'offer' end
+function T.offer_ref(env,offer,ship,shown)
  local want=T.id_text(env,offer)
  if not want then return nil,'offer' end
  local ship_text=T.id_text(env,ship)
+ if shown and ship_text and ship_text==shown.ship then
+  local ref,why=listed_offer(env,shown.list,want,shown.partner,1)
+  if ref or why then return ref,why end
+ end
+ local ok,td=pcall(env.GetTradeData,offer)
+ if not ok or type(td)~='table' or td.station==nil then return nil,'offer' end
  for source=0,1 do
   local list
   if source==0 then list=env.GetTradeList(td.station,nil,false)
   elseif ship_text and env.GetWareExchangeTradeList then list=env.GetWareExchangeTradeList(env.ConvertStringToLuaID(ship_text),td.station) end
-  for _,entry in ipairs(trade_items(list)) do
-   if T.id_text(env,entry.id)==want then
-    local kind=entry.isbuyoffer and T.BUY or entry.isselloffer and T.SELL
-    if not kind or type(entry.ware)~='string' then return nil,'offer' end
-    local mission=entry.ismissionoffer and true or false
-    local same,at=trade_matches(list,entry.ware,kind,mission),nil
-    for i,m in ipairs(same) do if T.id_text(env,m.id)==want then at=i end end
-    if not at or #same>255 then return nil,'offer' end
-    return {s=td.station,w=entry.ware,c=kind+(mission and T.MISSION or 0)+source*T.EXCHANGE+16*at+4096*#same}
-   end
-  end
+  local ref,why=listed_offer(env,list,want,td.station,source)
+  if ref or why then return ref,why end
  end
  return nil,'offer_unlisted'
 end
@@ -12909,18 +13717,78 @@ function T.resolve_offer(env,ref,ship)
   return nil,'offer_changed',string.format('was=%d now=%d kind=%s mission=%d list=%s of=%d',count,#same,kind==T.BUY and 'buy' or 'sell',
    mission and 1 or 0,source==0 and 'station' or 'exchange',#trade_items(list))
  end
- return same[at].id
+ return same[at].id,nil,same[at]
+end
+-- A captain's ordinary queued trade can be accepted before X4 updates the offer list. Keep the
+-- uncommitted part of the offer for concurrent inputs. A fresh input uses the current offer.
+function T.market_stock(R,env,ref,entry,amount,source,tick)
+ if ref.c%16~=T.BUY and ref.c%16~=T.SELL then return end -- exclude exchanges and missions
+ local id,available=T.id_text(env,ref.s),tonumber(entry.amount)
+ if not id or not available or not amount or amount<=0 then return end
+ local key=id..'/'..ref.w..'/'..ref.c
+ -- The current list may already reflect some or all of the first reservation.
+ local prior=K.remaining(R.market,key,source,tick)
+ if prior then available=math.min(available,prior) end
+ if amount>available then return nil,'offer_reserved' end
+ return function() K.edit_frame(R.market,tick,true)[key]=available-amount end
+end
+-- Exchange menus list a virtual copy per pair. Two copies can both offer the last unit.
+-- Limit competing requests by the sending hold and ware, independent of the receiving ship.
+-- A newer quote starts from the game's current inventory again.
+function T.exchange_stock(R,env,ref,entry,ship,amount,source,tick)
+ if math.floor(ref.c/T.EXCHANGE)%2~=1 then return end
+ local supplier=ref.c%4==T.SELL and ref.s or ship
+ local id=T.id_text(env,supplier)
+ local offer=tonumber(entry.amount)
+ if not id or not offer or not amount or amount<=0 then return end
+ -- Planned trades can leave less on offer than is physically aboard. A quote that
+ -- shrank in transit must cover even the first request, without a partial fill.
+ if amount>offer then return nil,'cargo_reserved' end
+ local key=id..':'..ref.w
+ local cargo=env.GetComponentData(env.ConvertStringToLuaID(id),'cargo')
+ local available=math.min(offer,type(cargo)=='table' and tonumber(cargo[ref.w]) or offer)
+ local prior=K.remaining(R.reserved,key,source,tick)
+ if prior then
+  available=math.min(available,prior)
+  if amount>available then return nil,'cargo_reserved' end
+ end
+ return function() K.edit_frame(R.reserved,tick,true)[key]=math.max(0,available-amount) end
+end
+-- X4 keeps one planning copy per container. Closing either of two menus on it
+-- used to delete the other pilot's exchange offers before their Confirm ran.
+-- Rebuild the remaining menu's copy from the current queue, in slot order.
+-- A redraw by the same pilot replaces its mode. The last close really frees it.
+function T.planning_mode(R,env,slot,slots,args,n)
+ local id=T.id_text(env,args[1])
+ if not id or type(args[2])~='boolean' then return nil,n end
+ local users=R.planning[id] or {}
+ local mode
+ if args[2] then
+  mode={after=args[3],n=n}
+ else
+  for k=1,slots do
+   if k~=slot and users[k] then
+    args[2],args[3],n=true,users[k].after,users[k].n
+    break
+   end
+  end
+ end
+ return function()
+  users[slot]=mode
+  R.planning[id]=next(users) and users or nil
+ end,n
 end
 -- The family's part of a session. p: the session's parameters (gate, C, env, log, mask, slot_ships, own_slot, slots, fleet_tick,
 -- trade_fund); refuse(what, why). Returns run(slot, op, hex) and frame(tick) for the core, the counts and authority().
 function T.attach(S,p,refuse)
  local gate,C,env,log=p.gate,p.C,p.env,p.log
  local K=X4LAN_UI_REPLAY_CORE
- local R={captured=0,applied=0,skipped=0,refused=0,view=0,exchange_shown=0}
+ local R={captured=0,applied=0,skipped=0,refused=0,view=0,exchange_shown=0,settings={},market={},reserved={},planning={}}
  local stock=S.stock
  for _,name in ipairs(T.GLOBALS) do if stock[name]==nil then stock[name]=env[name] end end
- for _,name in ipairs({'GetPlayerMoney','GetTradeShipList'}) do if stock[name]==nil then stock[name]=env[name] end end
- for _,line in ipairs({'UniverseID GetPlayerID(void);','void AddPlayerMoney(int64_t);','bool HasShipTradeLoopCargoReservationOverride(UniverseID);',
+ for _,name in ipairs({'GetPlayerMoney','GetTradeShipList','GetWareExchangeTradeList'}) do if stock[name]==nil then stock[name]=env[name] end end
+ for _,line in ipairs({'UniverseID GetPlayerID(void);','void AddPlayerMoney(int64_t);','bool IsComponentClass(UniverseID,const char*);',
+   'bool HasShipTradeLoopCargoReservationOverride(UniverseID);',
    'void SetShipTradeLoopCargoReservationOverride(UniverseID,bool);','void RemoveShipTradeLoopCargoReservationOverride(UniverseID);'}) do pcall(ffi.cdef,line) end
  local slot_ship,faction_of,slot_faction=S.companies.slot_ship,S.companies.faction_of,S.companies.slot_faction
  R.slot_ship,R.faction_of,R.slot_faction=slot_ship,faction_of,slot_faction
@@ -12955,18 +13823,76 @@ function T.attach(S,p,refuse)
  -- A refused money call of this client's own player: its info line (T.money_refusal), throttled.
  local money_told
  function R.tell_money(name,why,tick)
-  if not T.MONEY[name] or not p.notify then return end
+  if not T.MONEY[name] or not (p.notify or p.say) then return end
   tick=tonumber(tick or S.tick) or 0
-  if money_told and tick-money_told<T.MONEY_NOTICE_TICKS then return end
-  money_told=tick
+  -- Budget changes are complete confirmations. A batch of ordinary transfers
+  -- can fail on the same balance. Tell this player once, keep every receipt.
+  if not tostring(why):find('budget_',1,true) then
+   if money_told and tick-money_told<T.MONEY_NOTICE_TICKS then return end
+   money_told=tick
+  end
   R.money_told=(R.money_told or 0)+1
-  pcall(p.notify,T.money_refusal(why));S.say(T.money_refusal(why))
+  local message=T.money_refusal(why)
+  if p.notify then pcall(p.notify,message) end
+  S.say(message,'trade_refused')
  end
- local function capture(id,name,args,n)
-  local hex,why=K.encode_call(args,n,S.ctx)
+ local function capture(id,name,args,n,marker)
+  -- The second argument is the executing ship. Offer fields, prices and amounts remain numbers.
+  local hex,why=K.encode_call(args,n,S.ctx,nil,name=='AddTradeToShipQueue' and T.SUBJECT[name] or nil)
   if not hex then R.refused=R.refused+1;R.tell_money(name,why);return refuse(name,why) end
-  if gate.ui_replay_push(T.OP_LUA,trade_hex(id)..hex)==1 then S.captured=S.captured+1;R.captured=R.captured+1
+  if gate.ui_replay_push(T.OP_LUA,trade_hex(id)..(marker or '')..hex)==1 then S.captured=S.captured+1;R.captured=R.captured+1
   else R.refused=R.refused+1;R.tell_money(name,'native');log('UI_REPLAY_REFUSED what='..name..' why=native') end   -- UI_REPLAY_REFUSED_NATIVE says why
+ end
+ local overview
+ local function confirm(menu,fn,...)
+  if S.replaying or gate.ui_replay_local()~=1 or overview then return fn(...) end
+  local click={station=menu.containerid}
+  overview=click
+  local results=K.held(env,fn,...)
+  overview=nil
+  if #click>0 then
+   local ok,args=pcall(T.budget_capture,p,click)
+   if results[1] and ok and args then capture(9,'SetMaxBudget',args,5,T.BUDGET)
+   else
+    R.refused=R.refused+1;R.tell_money('SetMaxBudget','budget_invalid');refuse('SetMaxBudget','budget_invalid')
+   end
+  end
+  if not results[1] then error(results[2],0) end
+  return unpack(results,2,results.n)
+ end
+ -- Stock binds these handlers when drawing the account row. Keep the original
+ -- functions across re-arms, including a return to a separate-faction game.
+ function R.wrap_budget()
+  for _,menu in ipairs(p.menus and p.menus() or env.Menus or {}) do
+   if type(menu)=='table' and menu.name=='StationOverviewMenu' and (menu.buttonAccountConfirm or menu.buttonAccountToEstimate) then
+    for _,key in ipairs({'buttonAccountConfirm','buttonAccountToEstimate'}) do
+     local original=menu['x4lan_'..key] or menu[key]
+     if type(original)=='function' then
+      menu['x4lan_'..key]=original
+      menu[key]=p.coop and function(...) return confirm(menu,original,...) end or original
+     end
+    end
+    R.wrap_budget=nil
+    return
+   end
+  end
+ end
+ R.wrap_budget()
+ if stock.GetWareExchangeTradeList then
+  env.GetWareExchangeTradeList=stock.GetWareExchangeTradeList
+  if p.coop then
+   env.GetWareExchangeTradeList=function(ship,partner,...)
+    local list=stock.GetWareExchangeTradeList(ship,partner,...)
+    if R.vcargo_quiet or (not S.replaying and gate.ui_replay_local()==1) then
+     local rows={}
+     for i,item in ipairs(list or {}) do
+      rows[i]={id=item.id,ware=item.ware,isbuyoffer=item.isbuyoffer,isselloffer=item.isselloffer,ismissionoffer=item.ismissionoffer}
+     end
+     R.shown_exchange={ship=T.id_text(env,ship),partner=partner,list=rows}
+    end
+    return list
+   end
+  end
  end
  for id,name in ipairs(T.GLOBALS) do
   if stock[name] then
@@ -12976,8 +13902,15 @@ function T.attach(S,p,refuse)
     if name=='SetVirtualCargoMode' and R.vcargo_quiet then return end
     if S.replaying or gate.ui_replay_local()~=1 then return prev(...) end
     local args,n={...},select('#',...)
+    if overview and T.MONEY[name] then
+     args.name,args.n=name,n
+     overview[#overview+1]=args
+     return
+    end
     if name=='SetVirtualCargoMode' then   -- the mode an exchange menu waits for (T.exchange_wait), once it is sent
-     S.plan_ledger=nil   -- a planning copy made or freed (everywhere at the apply): the sliders' changes start again
+     -- Cancel and ship changes also end a preview, before the close travels.
+     if p.coop then T.plan_undo(S,log) else S.plan_ledger=nil end
+     R.shown_exchange=nil
      local sent=R.captured
      capture(id,name,args,n)
      if args[2] and R.captured>sent then T.exchange_wait(R,S,p) end
@@ -12988,7 +13921,7 @@ function T.attach(S,p,refuse)
      args[1]=nil   -- the player entity: the apply names X4's own
     elseif name=='AddTradeToShipQueue' then
      T.plan_undo(S,log)   -- the menu's Confirm: its planning copy as the open made it, as on every other client
-     local ref,why=T.offer_ref(env,args[1],args[2])
+     local ref,why=T.offer_ref(env,args[1],args[2],R.shown_exchange)
      if not ref then R.refused=R.refused+1;return refuse(name,why) end
      args[1]=ref
     end
@@ -13028,36 +13961,74 @@ function T.attach(S,p,refuse)
   end
  end
  -- One due event (the probe's frame, every client): ok, what happened.
+ -- A local slider changes virtual cargo immediately. Before an ordered call
+ -- touches either of those holds, undo its stock mutations on this machine.
+ -- The selected amounts and offer identities stay in the local menu.
+ local function clear_preview(container)
+  if not S.plan_ledger then return end
+  local users=R.planning[T.id_text(env,container)]
+  if users and users[p.own_slot or 1] then T.plan_undo(S,log) end
+ end
  function R.run(slot,op,hex,tick)
   if op==T.OP_FFI then
+   local hook=tonumber(hex:sub(1,2),16)
+   local source=p.coop and T.OFFER_SETTINGS[hook] and K.edit_source(S,slot,op,hex,tick)
    local subject,gone=gate.ui_trade_subject(hex)
    if not subject then R.skipped=R.skipped+1;return false,gone end   -- a mismatch or a decode error stops natively
    local no=R.authority(slot,subject,'ffi',{})
    if no then R.skipped=R.skipped+1;return false,'ffi '..no end
+   local commit,why
+   if source then
+    commit,why=T.offer_edit(R,slot,subject,hook,hex,source,tick)
+    if why then R.skipped=R.skipped+1;return false,T.OFFER_SETTINGS[hook]..' '..why end
+   end
    local ok,what=gate.ui_trade_run(slot,hex)
+   if ok==1 and commit then commit() end
    if ok==1 then R.applied=R.applied+1 else R.skipped=R.skipped+1 end
    return ok==1,what
   end
   local name=T.GLOBALS[tonumber(hex:sub(1,2),16) or 0]
-  if not name or not stock[name] then gate.ui_replay_fail('ui_trade_op');return false,'op' end
-  local args,n=K.decode_call(hex:sub(3),S.ctx)
+  local budget=name=='SetMaxBudget' and hex:sub(3,4)==T.BUDGET
+  if not name or not budget and not stock[name] then gate.ui_replay_fail('ui_trade_op');return false,'op' end
+  local source=p.coop and (T.SETTINGS[name] or name=='AddTradeToShipQueue') and K.edit_source(S,slot,op,hex,tick)
+  local args,n=K.decode_call(hex:sub(budget and 5 or 3),S.ctx)
   if not args then
    if n=='mismatch' then gate.ui_replay_fail('ui_ref_mismatch') elseif n~='gone' then gate.ui_replay_fail('ui_lua_decode') end
    R.skipped=R.skipped+1;return false,name..' '..tostring(n)
   end
+  if name=='SetMaxBudget' and (n~=(budget and 5 or 2) or budget and (not p.coop or hex:sub(7,8)~=trade_hex(TAG.luaid))) then
+   R.skipped=R.skipped+1;return false,name..' budget_invalid'
+  end
   local no=R.authority(slot,args[T.SUBJECT[name]],name,args)
   if no then R.skipped=R.skipped+1;return false,name..' '..no end
-  -- Own companies too: friends can share one of them. Not once the players have parted with Dynamic Sector Loading on (p.apart):
-  -- the PCs hear of a sum some steps apart then, and one would refuse what another pays.
-  if (name=='TransferPlayerMoneyTo' or name=='TransferMoneyToPlayer') and not (p.apart and p.apart()) then
+  local plan
+  if budget then
+   local ok,why
+   ok,why,plan=pcall(T.check_budget,p,stock,slot,args)
+   if not ok or why then R.skipped=R.skipped+1;return false,name..' '..(ok and why or 'budget_invalid') end
+  elseif (name=='TransferPlayerMoneyTo' or name=='TransferMoneyToPlayer') and not (p.apart and p.apart()) then
    local ok,why=pcall(T.check_balance,gate,env,slot,name,args)
    if not ok or why then R.skipped=R.skipped+1;return false,name..' '..(ok and why or 'balance_unavailable') end
   end
-  local plain,plain_why,station_list,counted
-  if name=='AddTradeToShipQueue' then
+  local reserve,plain,plain_why,entry,station_list,counted
+  if p.coop and T.SETTINGS[name] then
+   local reason
+   reserve,reason=T.station_edit(R,env,slot,name,args,source,tick)
+   if reason then R.skipped=R.skipped+1;return false,name..' '..reason end
+  elseif p.coop and name=='SetVirtualCargoMode' then
+   clear_preview(args[1])
+   reserve,n=T.planning_mode(R,env,slot,p.slots or 1,args,n)
+  elseif name=='AddTradeToShipQueue' then
+   if p.coop and type(args[1])=='table' and type(args[1].c)=='number' and math.floor(args[1].c/T.EXCHANGE)%2==1 then
+    clear_preview(args[2])
+    clear_preview(args[1].s)
+   end
    station_list=type(args[1])=='table' and type(args[1].c)=='number' and math.floor(args[1].c/T.EXCHANGE)%2==0
-   plain,plain_why,counted=T.resolve_offer(env,args[1],args[2])
-   if not plain and not station_list then R.skipped=R.skipped+1;return false,name..' '..plain_why..(counted and ' '..counted or '') end
+   plain,plain_why,entry=T.resolve_offer(env,args[1],args[2])
+   if not plain then
+    counted=entry
+    if not station_list then R.skipped=R.skipped+1;return false,name..' '..plain_why..(counted and ' '..counted or '') end
+   end
   elseif name=='SignalObject' then
    if not T.SIGNALS[args[2]] then gate.ui_replay_fail('ui_trade_op');return false,'signal' end
    args[1]=env.ConvertStringTo64Bit(T.id_text(env,C.GetPlayerID()))
@@ -13078,28 +14049,91 @@ function T.attach(S,p,refuse)
    local offer,why=plain,plain_why
    if scope==1 and station_list then
     local okr,found,no,count=pcall(T.resolve_offer,env,args[1],args[2])
-    if okr then offer,why,counted=found,no,count else offer,why,counted=nil,'offer',nil end
+    if okr then offer,why,entry,counted=found,no,count,not found and count or nil else offer,why,counted=nil,'offer',nil end
     if offer and not (plain and T.id_text(env,plain)==T.id_text(env,offer)) then R.own_offers=(R.own_offers or 0)+1;own=' own_offer' end
    end
    if not offer then
     if scope==1 and gate.ui_trade_scope_end()~=1 then return false,'scope' end
     R.skipped=R.skipped+1;return false,name..' '..why..(counted and ' '..counted or '')
    end
+   -- Resolve the reservation against the offer in this company's view. Keep the scope
+   -- paired even if a stale order or an unavailable inventory prevents the call.
+   if source then
+    local okr=true
+    if math.floor(args[1].c/T.EXCHANGE)%2==1 then
+     okr,reserve,why=pcall(T.exchange_stock,R,env,args[1],entry,args[2],tonumber(args[3]),source,tick)
+    elseif args[4]==false then
+     okr,reserve,why=pcall(T.market_stock,R,env,args[1],entry,tonumber(args[3]),source,tick)
+    end
+    if not okr or why then
+     if scope==1 and gate.ui_trade_scope_end()~=1 then return false,'scope' end
+     R.skipped=R.skipped+1;return false,name..' '..(okr and why or 'offer')
+    end
+   end
    args[1]=offer
   end
-  local ok,result=pcall(stock[name],unpack(args,1,n))
+  local ok,result
+  if budget then ok,result=pcall(apply_budget,p,stock,args,plan)
+  else ok,result=pcall(stock[name],unpack(args,1,n)) end
   if scope==1 and gate.ui_trade_scope_end()~=1 then return false,'scope' end
+  if budget then
+   if not ok then gate.ui_replay_fail('ui_budget_apply');R.skipped=R.skipped+1;return false,name..' budget_error' end
+   if result==false then R.skipped=R.skipped+1;return false,name..' budget_failed' end
+   R.applied=R.applied+1;return true,name..' budget_set'..plan.details
+  end
+  if reserve and ok and result~=false then reserve() end
   if ok and T.DUE_CALLS[name] then T.due_refresh(env,log,slot,tick) end   -- the credit display (T.due_refresh)
   if ok then R.applied=R.applied+1 else R.skipped=R.skipped+1 end
-  return ok,ok and name..(scope==1 and ' scope' or '')..own or tostring(result)
+  return ok,ok and name..(scope==1 and ' scope' or '')..own or tostring(result),result==false
+ end
+ -- PUIREP's answers describe one tick. Keep a single ordered receipt for the
+ -- co-op company's trade calls so that accepting opposite orders cannot cancel
+ -- out. Use the same input bytes each PC received, never a locally resolved
+ -- offer or component, a returned ID, an error string or a menu preview.
+ local orders,order_part='',''
+ local function set_orders(receipt)
+  orders=receipt
+  order_part=receipt~='' and '|UIORDER_1:'..receipt or ''
+ end
+ if p.coop then
+  function R.order_state() return 'v1:'..orders end
+  function R.order_restore(text)
+   local saved=text:match('^v1:([a-f0-9]*)$')
+   assert(saved and (#saved==0 or #saved==64),'join: invalid trade receipt')
+   set_orders(saved)
+  end
  end
  -- A money call of this client's own player skipped at its apply (on every client alike): said on this client's screen.
  local run_call=R.run
  function R.run(slot,op,hex,tick)
-  local ok,what=run_call(slot,op,hex,tick)
-  if not ok and op==T.OP_LUA and slot==(p.own_slot or 1) then
+  local ok,what,declined=run_call(slot,op,hex,tick)
+  -- The whole confirmation has one refusal and one notice, even when the
+  -- authority or wallet check returned an ordinary trade refusal.
+  if not ok and op==T.OP_LUA and hex:sub(1,4)=='09'..T.BUDGET and not what:match('^SetMaxBudget budget_') then
+   what='SetMaxBudget budget_refused '..what:gsub('^SetMaxBudget ','')
+  end
+  if p.coop and op==T.OP_LUA and T.GLOBALS[tonumber(hex:sub(1,2),16) or 0]=='AddTradeToShipQueue' then
+   local verdict=not ok and 'refused' or declined and 'declined' or 'applied'
+   local digest=gate.sha256 or X4LAN_SHA256.digest
+   set_orders(digest(table.concat({'UIORDER_1',orders,tick,slot,hex,verdict},':')))
+   log('UI_TRADE_ORDER tick='..tick..' slot='..slot..' result='..verdict..' receipt='..orders)
+  end
+  if not ok and slot==(p.own_slot or 1) and tostring(what):match(' setting_changed$') then
+   -- One message even if both parts of the rejected offer reached the gate.
+   if R.setting_told~=tick then
+    R.setting_told=tick
+    local message='Multiplayer: another pilot changed this station setting. Check the current value and try again.'
+    if p.notify then pcall(p.notify,message) end
+    S.say(message,'trade_refused')
+   end
+  elseif not ok and op==T.OP_LUA and slot==(p.own_slot or 1) then
    local name=T.GLOBALS[tonumber(hex:sub(1,2),16) or 0]
-   if name then R.tell_money(name,what,tick) end
+   if name=='AddTradeToShipQueue' and p.notify and what=='AddTradeToShipQueue cargo_reserved' then
+    pcall(p.notify,'Multiplayer: cargo already reserved. The transfer was not queued. Check the available amount.')
+   elseif name=='AddTradeToShipQueue' and p.notify and p.coop
+     and (what==name..' offer_reserved' or what==name..' offer_changed') then
+    pcall(p.notify,'Multiplayer: this trade offer has changed. Check the available quantity and place a new order.')
+   elseif name then R.tell_money(name,what,tick) end
   end
   return ok,what
  end
@@ -13157,7 +14191,9 @@ function T.attach(S,p,refuse)
   if tick%T.STATUS_TICKS==0 then
    log('UI_TRADE_STATUS tick='..tick..' '..tostring(gate.ui_trade_status())..' lua='..R.captured..'/'..R.applied..'/'..R.skipped..'/'..R.refused..' view='..R.view..' own_offers='..(R.own_offers or 0))
   end
-  return '|'..text
+  -- Keep this separate from UITRADE_1: the reduced split-sector digest
+  -- deliberately omits local execution outcomes, as it does for PUIREP.
+  return '|'..text..order_part
  end
  return R
 end
@@ -14797,6 +15833,17 @@ function M.session(p)
   for _,m in ipairs(p.menus and p.menus() or {}) do if type(m)=='table' and m.name==name then return m end end
  end
  U.menu_of=menu_of
+ -- Coalesce parameter writes for one open ship. Leave the local pilot's
+ -- pending edits, waits and other open menus alone. Let X4 finish the step.
+ function U.order_changed(slot,ship,tick)
+  if not U.on or slot==own then return end
+  local m=menu_of('MapMenu')
+  if not (m and m.shown and m.infoSubmenuObject) then return end
+  local id=M.id_text(env,ship)
+  if id and id==M.id_text(env,m.infoSubmenuObject) then
+   if not U.changed or U.changed.id~=id then U.changed={id=id,tick=tick} end
+  end
+ end
  local wrap_map   -- below: the map's catch-up draw (the waits ask it too)
  -- S.apply: each record of a batch, every slot's; this client's own slot's are what its menus wait for.
  local function wait_landed(slot,op,ok,w,tick)
@@ -15024,6 +16071,10 @@ function M.session(p)
   if not U.on then return end
   local m=menu_of('MapMenu')
   if m then wrap_map(m) end
+  if U.changed and tick>U.changed.tick then
+   if m and m.shown and M.id_text(env,m.infoSubmenuObject)==U.changed.id then m.x4lan_draw=true end
+   U.changed=nil
+  end
   local sc=menu_of('StationConfigurationMenu')
   if sc then wrap_build_rule(sc) end
   if U.again and tick>=U.again then U.again=nil;U.due=true end

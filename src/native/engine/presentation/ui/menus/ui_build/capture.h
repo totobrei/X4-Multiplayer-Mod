@@ -102,18 +102,32 @@ static int uibuild_encode(const uibuild_claim *c, const uint64_t *frame, uibuild
             case 'K': {
                 unsigned list = 0;
                 uint32_t index = 0;
-                if (!uibuild_task_find(uirep_component(uiguard_arg(frame, 0)), a, &list, &index)) {
+                unsigned char *yard = uirep_component(uiguard_arg(frame, 0));
+                if (!uibuild_task_find(yard, a, &list, &index)) {
                     w->why = "task";
                 } else {
                     const unsigned k = pstk_capture_slot;
                     const int own =
                             uibuild_factions && k >= 2 && k <= PILOT_SLOTS && uibuild_faction_id[k - 1][0];
                     const char *as = own ? uibuild_faction_id[k - 1] : NULL;
-                    const uint32_t mark = uibuild_task_mark(a, as); /* without a mark: the place alone */
-                    uibuild_u8(w, mark ? list | UIBUILD_TASK_MARKED : list);
+                    const int observed = !uibuild_factions;
+                    const uint32_t mark = observed ? uibuild_task_shared_mark(a) : uibuild_task_mark(a, as);
+                    unsigned other = 0;
+                    if (observed && (!mark || !uibuild_task_rank(yard, list, a, mark, &index, &other))) {
+                        w->why = "task";
+                        break;
+                    }
+                    uibuild_u8(w, list | (mark ? UIBUILD_TASK_MARKED : 0) |
+                                          (observed ? UIBUILD_TASK_OBSERVED | UIBUILD_TASK_RANKED : 0));
                     uibuild_u32(w, index);
                     if (mark) {
                         uibuild_u32(w, mark);
+                    }
+                    if (observed) {
+                        /* Last applied batch visible at the click. A joiner may only know the loaded step. */
+                        const uint64_t issued = stats.issued;
+                        uibuild_u64(w, uibuild_frame_tick ? uibuild_frame_tick : issued ? issued - 1 : 0);
+                        uibuild_u16(w, other);
                     }
                 }
                 break;

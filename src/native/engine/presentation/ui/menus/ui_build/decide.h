@@ -180,6 +180,10 @@ static int uibuild_add_lua(unsigned id, const unsigned char *payload, unsigned l
         *why = "family";
         return 0;
     }
+    if (id == 5 && (uibuild_factions || scoped || !length || uibuild_open_records)) {
+        *why = "workbench";
+        return 0;
+    }
     if (uibuild_factions && pstk_capture_slot >= 2 && id != 3 &&
         !(scoped && (id <= 2 || id == 4) && uitrade_wanted())) {
         *why = "factions";

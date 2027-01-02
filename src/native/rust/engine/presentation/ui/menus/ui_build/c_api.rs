@@ -665,6 +665,7 @@ x4::c_api! {
         fn async_fail(why: CText) = "uirep_async_fail(why)";
         fn component_of(runtime: u64) -> Address = "(unsigned char *)uirep_component(runtime)";
         fn task_mark(id: u64, player_as: *const u8) -> u32 = "uibuild_task_mark(id, (const char *)player_as)";
+        fn task_shared_mark(id: u64) -> u32 = "uibuild_task_shared_mark(id)";
         fn check_of(runtime: u64) -> u64 = "(uint64_t)uirep_check_of(runtime)";
         fn reference_c(reference: *mut u8, runtime: u64) = "uirep_put_ref(reference, runtime)";
         fn guard_armed() -> c_int = "uiguard_armed";

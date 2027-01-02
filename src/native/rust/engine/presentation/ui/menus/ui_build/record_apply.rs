@@ -22,6 +22,14 @@ use super::types::{
 const REASON_TEXT: usize = 47;
 /// The claim that commits a plan (UIBUILD_PLAN_CLAIM).
 const PLAN_CLAIM: &core::ffi::CStr = c"SetConstructionSequenceFromConstructionMap";
+// Build storage may still expose the previous sequence for the rest of the apply tick.
+const PLAN_CAP: usize = SLOTS * super::types::RECORDS_CAP;
+static ACCEPTED_PLANS: x4::Cell<[u64; PLAN_CAP]> = x4::Cell::new([0; PLAN_CAP]);
+static ACCEPTED_COUNT: x4::Cell<usize> = x4::Cell::new(0);
+// Paid docked refits may follow a repair signal. Remember just the possible next task in this batch.
+static REPAIR_TASK: x4::Cell<[usize; SLOTS]> = x4::Cell::new([0; SLOTS]);
+// Last dependent row in this batch only. The optional debit is between removal and installation.
+static WORKBENCH_LAST: x4::Cell<[usize; SLOTS]> = x4::Cell::new([0; SLOTS]);
 
 /// A claimed function taking one float (C's uibuild_float1_fn).
 type Float1Fn = extern "C" fn(u64, f32);
@@ -30,7 +38,7 @@ type CallFn = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u6
 
 /// What the step answers and which of the caller's places it fills.
 pub struct Step {
-    /// 1 ran or skipped, 2 a Lua record, 0 done, -1 stopped.
+    /// 1 ran or skipped, 2 a Lua record, 3 crew, 4 claim, 5 captain review, 0 done, -1 stopped.
     pub answer: i32,
     /// The Lua record's ID, bytes and count, written when `lua_set`.
     pub lua: u32,
@@ -44,12 +52,23 @@ pub struct Step {
     pub why: CText,
     /// 1: the Lua core runs the record in the slot's faction scope.
     pub scope: i32,
+    /// Local target and ranges for a shared workbench precondition.
+    pub(super) workbench: Option<(u64, super::workbench::Order)>,
 }
 
 impl Step {
     /// Nothing filled yet.
     const fn new(answer: i32) -> Step {
-        Step { answer, lua: 0, payload: Address::NULL, length: 0, lua_set: false, why: CText::NULL, scope: 0 }
+        Step {
+            answer,
+            lua: 0,
+            payload: Address::NULL,
+            length: 0,
+            lua_set: false,
+            why: CText::NULL,
+            scope: 0,
+            workbench: None,
+        }
     }
 
     /// Not run (gate.ui_build_step's answer when it does not step).
@@ -164,6 +183,7 @@ fn check_sale(slot: u32, tick: u64, rx: Address, what: &What) -> Option<Step> {
     }
     if skip.is_null() {
         STATE.sale_end.set_at(slot as usize - 1, next);
+        what.row().word("sale");
         return None;
     }
     for i in first - 1..next {
@@ -179,6 +199,12 @@ fn check_sale(slot: u32, tick: u64, rx: Address, what: &What) -> Option<Step> {
 
 /// The next record of slot `slot`'s ready batch at tick `tick`; its row into `what` where C writes one.
 pub fn step(slot: u32, tick: u64, what: &What) -> Step {
+    step_reviewed(slot, tick, what, 1, &mut [0; 6])
+}
+
+/// The UI requests a review with zero and returns immediately with approval (1) or a negative reason.
+/// The native harness above has no Lua roster and uses the ordinary preapproved path.
+pub fn step_reviewed(slot: u32, tick: u64, what: &What, review: i32, crew: &mut [u64; 6]) -> Step {
     if !(1..=SLOTS as u32).contains(&slot)
         || c_api::rx_mut(c_api::rx_address(slot as usize - 1)).state != RX_READY
     {
@@ -198,10 +224,36 @@ pub fn step(slot: u32, tick: u64, what: &What) -> Step {
     let record = x.record as usize;
     let data = at + RECORD_HEAD;
     x.at += RECORD_HEAD as u32 + n;
+    if record == 0 && STATE.frame_tick.get() != tick {
+        ACCEPTED_COUNT.set(0);
+    }
     if record == 0 || kind == KIND_LUA {
         STATE.sale_end.set_at(slot as usize - 1, 0);
     }
+    // Each shopping-list entry is paid once, including entries with several hulls.
+    if record == 0 {
+        REPAIR_TASK.set_at(slot as usize - 1, 0);
+        WORKBENCH_LAST.set_at(slot as usize - 1, 0);
+    }
+    if record == 0 || kind != KIND_CALL {
+        x.purchase = 0;
+    }
     if kind == KIND_LUA {
+        if blocked(slot, record, x) {
+            x.record += 1;
+            skipped(rx, record);
+            what.row().word("TransferPlayerMoneyTo").text("skipped", "depends");
+            return Step::new(1);
+        }
+        let next = x.at as usize;
+        if id == 1 && x.record + 3 < x.records && x.buf[next] == KIND_LUA && x.buf[next + 1] == 4 {
+            REPAIR_TASK.set_at(slot as usize - 1, record + 2);
+        }
+        if let Some(marker) =
+            super::payment::debit(x, id, STATE.factions.get() == 0, |id| c_api::claim(id).name)
+        {
+            what.row().word(marker);
+        }
         if id == 2
             && let Some(step) = check_sale(slot, tick, rx, what)
         {
@@ -211,6 +263,19 @@ pub fn step(slot: u32, tick: u64, what: &What) -> Step {
         let mut step =
             Step { lua: id, payload: c_api::buf_address(rx, data), length: n, lua_set: true, ..Step::new(2) };
         x.state = RX_LUA;
+        if id == 5 {
+            match super::workbench::review(rx) {
+                Ok((ship, order)) => {
+                    WORKBENCH_LAST.set_at(slot as usize - 1, order.last());
+                    step.workbench = Some((ship, order));
+                    return step;
+                }
+                Err(reason) => {
+                    c_api::rx_mut(rx).state = RX_IDLE;
+                    return Step::stop(reason);
+                }
+            }
+        }
         if STATE.factions.get() != 0 && slot >= 2 {
             if id == 3 {
                 // SetComponentName enforces ownership via K.other_ship and needs no faction swap
@@ -246,7 +311,36 @@ pub fn step(slot: u32, tick: u64, what: &What) -> Step {
     if flags & FLAG_REACH != 0 && slot == c_api::capture_slot() {
         plot_size::landed(a[0], c_api::tick());
     }
-    call_run(slot, id, claim, flags, record, &a, &marks, rx, what)
+    let before = marks.cancel_list.filter(|_| marks.gone == 0).and_then(|list| {
+        super::tasks_find::CHANGES
+            .before(a[0], c_api::component_of(a[0]), tick, list, |id| c_api::task_shared_mark(id))
+    });
+    let result = call_run(slot, tick, id, claim, flags, record, &a, &marks, rx, what, review);
+    if marks.cancel_list.is_some() || (STATE.factions.get() == 0 && claim.name.is(c"AddBuildTask6")) {
+        let x = c_api::rx_mut(rx);
+        if result.answer == 1 && x.ran[record] == 1 && x.results[record] != 0 {
+            if marks.cancel_list.is_some() {
+                super::tasks_find::CHANGES.cancelled(before, a[0], a[1]);
+            } else {
+                super::tasks_find::CHANGES.added(a[0], tick, x.results[record]);
+            }
+        }
+    }
+    if result.answer == 3 {
+        // Do not advance, count or commit until the menu has checked both ships.
+        // The array storage is the decoded arena and stays valid until the next step.
+        crew.copy_from_slice(&a[1..7]);
+        c_api::rx_mut(rx).at = at as u32;
+    } else if result.answer == 4 {
+        crew[..2].copy_from_slice(&a[..2]);
+        c_api::rx_mut(rx).at = at as u32;
+    } else if result.answer == 5 {
+        // The decoded actor is owned by this step's arena. Return its values, never the address.
+        let actor = Address::new(a[0] as usize).load_plain::<super::types::Actor>();
+        crew[..4].copy_from_slice(&[actor.entity, actor.person_controllable, actor.seed, a[1]]);
+        c_api::rx_mut(rx).at = at as u32;
+    }
+    result
 }
 
 /// The halves to reach in the arguments `a` become what X4 has to add; true when there is nothing to add.
@@ -331,10 +425,15 @@ fn plot_run(slot: u32, record: usize, rx: Address, data: usize, n: u32, what: &W
     Step::new(1)
 }
 
+fn blocked(slot: u32, record: usize, x: &super::types::Rx) -> bool {
+    record != 0 && record <= WORKBENCH_LAST.at(slot as usize - 1) && x.ran[record - 1] != 1
+}
+
 /// The decoded call of record `record` (claim `id`) skipped or run; its row into `what`.
 #[allow(clippy::too_many_arguments)]
 fn call_run(
     slot: u32,
+    tick: u64,
     id: u32,
     claim: &Claim,
     flags: u32,
@@ -343,8 +442,10 @@ fn call_run(
     marks: &Marks,
     rx: Address,
     what: &What,
+    review: i32,
 ) -> Step {
     let plan = claim.name.is(PLAN_CLAIM);
+    let unpaid = super::payment::unpaid(c_api::rx_mut(rx), claim.name, STATE.factions.get() == 0);
     let mut scoped = STATE.factions.get() != 0 && slot >= 2;
     let argument = if claim.slots == SLOTS_INVENTORY_ARG || claim.slots == SLOTS_TASK6_PAINT {
         a[usize::from(claim.arg)]
@@ -354,7 +455,9 @@ fn call_run(
     let mut skip = CText::NULL;
     // the skip reasons in C's order: the slot's refusal (its why), gone, depends, another slot's ship, the AFTER
     // condition, ReserveBuildPlot's faction
-    if !claims_refuse::slot_refusal(claim, slot, argument, &mut skip) {
+    if blocked(slot, record, c_api::rx_mut(rx)) {
+        skip = CText::of(if record == 1 { c"mod_changed" } else { c"depends" });
+    } else if !claims_refuse::slot_refusal(claim, slot, argument, &mut skip) {
         if marks.gone == 1 {
             skip = CText::of(c"gone");
         } else if marks.gone == 2 {
@@ -363,8 +466,43 @@ fn call_run(
             skip = CText::of(c"other_slot_ship");
         } else if let Some(why) = claims_refuse::unit_refused(claim, a[0], slot) {
             skip = CText::of(why);
+        } else if STATE.factions.get() == 0 && claim.name.is(c"ClaimShip") && review != 1 {
+            // A launched pod does not prevent X4 accepting another claim on the same target.
+            skip = match review {
+                0 => return Step::new(4),
+                -1 => CText::of(c"claim_pending"),
+                -2 => CText::of(c"claim_changed"),
+                _ => CText::of(c"claim_unknown"),
+            };
+        } else if STATE.factions.get() == 0
+            && claim.name.is(c"AssignHiredActor")
+            && c_api::text_at(a[2]) == Some(b"aipilot")
+            && review != 1
+        {
+            skip = match review {
+                0 => return Step::new(5),
+                -1 => CText::of(c"person_changed"),
+                -2 => CText::of(c"post_changed"),
+                _ => CText::of(c"post_unknown"),
+            };
+        } else if claim.name.is(c"PerformCrewExchange2")
+            && (a[4] != 0 || a[6] != 0)
+            && a[7..=9] == [0, 0, 0]
+            && review != 1
+        {
+            // Transfers involving a captain have different capacity rules and stay with X4.
+            skip = match review {
+                0 => return Step::new(3),
+                -1 => CText::of(c"crew_changed"),
+                -2 => CText::of(c"crew_full"),
+                _ => CText::of(c"crew_unknown"),
+            };
+        } else if unpaid {
+            skip = CText::of(c"unpaid");
         } else if claim.name.is(c"SellPlayerShip")
-            && (record >= STATE.sale_end.at(slot as usize - 1) || c_api::rx_mut(rx).ran[record - 1] != 1)
+            && (record == 0
+                || record >= STATE.sale_end.at(slot as usize - 1)
+                || c_api::rx_mut(rx).ran[record - 1] != 1)
         {
             skip = CText::of(c"unpaid");
         } else if flags & FLAG_AFTER != 0 && !after_ran(rx, record) {
@@ -372,6 +510,32 @@ fn call_run(
         } else if claim.name.is(c"ReserveBuildPlot") && !plot_faction_ok(slot, scoped, a[1]) {
             // the plot's faction: "player", in factions mode slot k's own
             skip = CText::of(c"faction");
+        }
+    }
+    // A refit at an owned wharf, one with no price or one after a repair
+    // signal can run without an adjacent debit. Verify its existing hull too.
+    if skip.is_null() && STATE.factions.get() == 0 && a[1] != 0 && claim.name.is(c"AddBuildTask6") {
+        let count = STATE.sale_count.get();
+        if STATE.sale_tick.get() == tick && STATE.sale_ships.with_mut(|ids| ids[..count].contains(&a[1])) {
+            skip = CText::of(c"already_sold");
+        } else {
+            let object = c_api::component_of(a[1]);
+            let own = c_api::player_faction();
+            if object.is_null() || own.is_null() || c_api::owner_of(object) != own {
+                skip = CText::of(c"owner");
+            } else if REPAIR_TASK.at(slot as usize - 1) == record
+                && super::payment::unpaid_repair(c_api::rx_mut(rx), record, |id| c_api::claim(id).name)
+            {
+                skip = CText::of(c"unpaid");
+            }
+        }
+    }
+    if plan && skip.is_null() && STATE.factions.get() == 0 {
+        let count = ACCEPTED_COUNT.get();
+        if ACCEPTED_PLANS.with_mut(|ids| ids[..count].contains(&a[0])) {
+            skip = CText::of(c"plan_pending");
+        } else if count == PLAN_CAP {
+            skip = CText::of(c"plan_limit");
         }
     }
     // Factions mode, slots 2+: the call runs with X4's player faction = the slot's (the trade family's scope).
@@ -580,6 +744,11 @@ fn plan_row(
         let skip = if skip.is_null() { CText::of(c"plan") } else { skip };
         what.row().word_ctext(claim.name).ctext("skipped", skip);
         return Step::new(1);
+    }
+    if result != 0 && STATE.factions.get() == 0 {
+        let at = ACCEPTED_COUNT.get();
+        ACCEPTED_PLANS.set_at(at, station);
+        ACCEPTED_COUNT.set(at + 1);
     }
     let x = c_api::rx_mut(rx);
     x.results[record] = result;

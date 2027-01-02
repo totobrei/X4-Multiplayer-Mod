@@ -43,7 +43,7 @@ _Static_assert(UIBUILD_BATCH_MAX <= UIBUILD_BATCH_CAP, "the short batch fits the
 #define UIBUILD_ARRAY_MAX 255u
 #define UIBUILD_ARGS 12u
 #define UIBUILD_RING 32u
-#define UIBUILD_LUA_MAX 4u /* Lua records 1..4: native_gate_ui_build_core.lua K.LUA */
+#define UIBUILD_LUA_MAX 5u /* Lua records 1..5: native_gate_ui_build_core.lua K.LUA */
 #define UIBUILD_KIND_PLOT 'P' /* HoloMap BuildPlotPlacementMapBehavior::apply_build_plot_placement */
 #define UIBUILD_PLOT_BOX_BYTES 48u   /* +0x1100..+0x112f: half-extents, center offset, radius (3 x vec4) */
 #define UIBUILD_PLOT_XFORM_BYTES 64u /* +0x1140..+0x117f: sector-relative transform (4 x vec4) */
@@ -241,7 +241,7 @@ typedef struct {
     unsigned char state, seq, count, next;
     unsigned length;
     unsigned char buf[UIBUILD_BATCH_MAX];
-    unsigned at, record, records;
+    unsigned at, record, records, purchase; /* 1-based debit record for the current purchase */
     uint64_t results[UIBUILD_RECORDS_MAX];
     unsigned char ran[UIBUILD_RECORDS_MAX];
     unsigned strings;
@@ -254,7 +254,7 @@ typedef struct {
     unsigned count, next, length, want_length;
     uint64_t want_hash, last_tick;
     unsigned char buf[UIBUILD_BATCH_CAP];
-    unsigned at, record, records;
+    unsigned at, record, records, purchase;
     uint64_t results[UIBUILD_RECORDS_CAP];
     unsigned char ran[UIBUILD_RECORDS_CAP];
     unsigned strings;

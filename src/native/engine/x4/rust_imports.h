@@ -12576,6 +12576,11 @@ X4_API uint32_t x4ubld_c_task_mark(uint64_t id, const uint8_t *player_as) {
     (void)player_as;
     return uibuild_task_mark(id, (const char *)player_as);
 }
+X4_API uint32_t x4ubld_c_task_shared_mark(uint64_t id);
+X4_API uint32_t x4ubld_c_task_shared_mark(uint64_t id) {
+    (void)id;
+    return uibuild_task_shared_mark(id);
+}
 X4_API uint64_t x4ubld_c_check_of(uint64_t runtime);
 X4_API uint64_t x4ubld_c_check_of(uint64_t runtime) {
     (void)runtime;

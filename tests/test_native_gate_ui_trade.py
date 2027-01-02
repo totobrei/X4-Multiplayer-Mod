@@ -9,6 +9,7 @@ fund, the receipt and money rows, the trade view of factions mode, the scripted 
 globals, the hooked exports against the inventory and the generated table, the specs against the stock prototypes); the
 real probe arming the family on the mocked gate; the option checker and the builder. The native half is tested in C:
 src/native/engine/presentation/ui/menus/tests/test_ui_trade.h."""
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -101,6 +102,7 @@ WORLD = r'''
 
 def client(coop=False):
     lua, g = uirep.client()
+    lua.execute((ROOT/'src/lockstep/base/ui/sha256.lua').read_text(encoding='utf-8'))
     lua.execute(WORLD)
     if coop:
         lua.execute("OWNERS['200']='player';OWNERS['300']='player'")
@@ -143,6 +145,8 @@ class MirrorTests(unittest.TestCase):
         lua, _ = uirep.client()
         wrapped = [n for n in lua.eval('X4LAN_UI_TRADE.GLOBALS').values() if n != 'SignalObject']
         self.assertEqual(native_lua, wrapped)
+        offers = list(lua.eval('X4LAN_UI_TRADE.OFFER_SETTINGS').values())
+        self.assertEqual(native_ffi[1:7], list(zip(offers, ['Isb', 'Isb', 'Isi', 'Isi', 'Is', 'Is'], strict=True)))
         covered = {(kind, name) for (kind, name), (_, group, cov) in inv.INVENTORY.items() if cov & inv.TRADE}
         self.assertEqual(covered, {('lua', n) for n in native_lua} | {('ffi', n) for n, _ in native_ffi})
         for (kind, name), (_, group, cov) in inv.INVENTORY.items():
@@ -212,6 +216,86 @@ class CaptureTests(unittest.TestCase):
           env.SetMinBudget(st,1000);env.SetMaxBudget(st,1500);env.SetVirtualCargoMode(make_id('200'),true,-1)''')
         self.assertEqual([p[2][:2] for p in pushed], ['02', '03', '04', '05', '06', '07', '08', '09', '0b'])
         self.assertEqual(values(g.stock_calls), [])
+
+
+class NumericTradeShipTests(unittest.TestCase):
+    """ConvertStringTo64Bit returns a Lua number for the map's executing freighter."""
+    @staticmethod
+    def world(slot):
+        lua, g = client(coop=True)
+        lua.execute("""
+          env.ConvertStringTo64Bit=function(v) return tonumber(v) end
+          KNOWN['925745']='abc12345';OWNERS['925745']='player'
+          -- Model the gate's second lookup by portable identity after a load.
+          gate.ui_replay_resolve=function(ref)
+            for id,check in pairs(KNOWN) do if check==ref:sub(17) then return id end end
+            return nil,'gone'
+          end
+          env.GetWareExchangeTradeList=function(ship,partner)
+            PAIR=DEC(ship)..'/'..DEC(partner)
+            return {{ware='energycells',id=make_id('9500'),isbuyoffer=true,amount=10}}
+          end
+        """)
+        lua.execute(f"S=trade_session({slot},{{coop=true}})")
+        return lua, g
+
+    def order(self, setup="", ship="env.ConvertStringTo64Bit('925745')"):
+        lua, g = self.world(1)
+        lua.execute(f"""
+          {setup}
+          LOCAL=1
+          local offer=env.GetWareExchangeTradeList(make_id('925745'),make_id('400'))[1]
+          env.AddTradeToShipQueue(offer.id,{ship},4,false)
+          LOCAL=0
+        """)
+        return [p[2] for p in values(g.pushed)]
+
+    def test_numeric_exchange_reloads_the_freighter_by_identity_not_reused_number(self):
+        word, = self.order()
+        for slot, runtime in ((1, '925745'), (2, '925877')):
+            lua, g = self.world(slot)
+            if slot == 2:
+                lua.execute("KNOWN['925745']='13572469';KNOWN['925877']='abc12345';OWNERS['925877']='player'")
+            lua.execute(f"DUE={{[50]='1:88:{word}'}};S.apply(50)")
+            self.assertEqual(values(g.stock_calls), [f'AddTradeToShipQueue(id:9500;{runtime};4;false)@player'])
+            self.assertEqual(g.PAIR, runtime+'/400')
+        # The existing 64-bit component form and the stock numeric form now agree byte for byte.
+        self.assertEqual([word], self.order(ship="925745ULL"))
+
+    def test_reused_number_after_sale_and_change_of_owner_cannot_trade(self):
+        word, = self.order()
+        for changed, reason in (("KNOWN['925745']='13572469'", "gone"), ("OWNERS['925745']='argon'", "not_owner")):
+            lua, g = self.world(2)
+            lua.execute(f"{changed};DUE={{[50]='1:88:{word}'}};S.apply(50)")
+            self.assertFalse(values(g.stock_calls))
+            self.assertIsNone(g.PAIR)
+            self.assertTrue(any("what=AddTradeToShipQueue "+reason in line for line in values(g.logs)))
+
+    def test_only_the_ship_moves_in_a_market_order_and_old_records_stay_readable(self):
+        lua, g = self.world(1)
+        lua.execute("""
+          local K=X4LAN_UI_REPLAY_CORE
+          LOCAL=1
+          env.AddTradeToShipQueue(make_id('9001'),925745,925745,false,true)
+          env.SetContainerWarePriceOverride(make_id('400'),'ore',true,925745)
+          LOCAL=0
+          local args,n=K.decode_call(pushed[1][2]:sub(3),S.ctx)
+          local old=assert(K.encode_call(args,n,S.ctx)) -- plain numbers in a legacy recording
+          KNOWN['925745']='13572469';KNOWN['925877']='abc12345'
+          legacy=K.decode_call(old,S.ctx)
+          order,count=K.decode_call(pushed[1][2]:sub(3),S.ctx)
+          price=K.decode_call(pushed[2][2]:sub(3),S.ctx)
+        """)
+        self.assertEqual(g.legacy[2], 925745)
+        self.assertEqual(g.count, 5)
+        self.assertEqual([g.order[i] for i in range(2, 6)], [925877, 925745, False, True])
+        self.assertEqual(g.price[4], 925745)
+
+    def test_reject_invalid_or_unidentified_numeric_ships_without_rounding(self):
+        for value in ("0", "-1", "925745.25", "2^53", "0/0", "math.huge"):
+            self.assertEqual(self.order(ship=value), [])
+        self.assertEqual(self.order("KNOWN['925745']=nil"), [])
+        self.assertEqual(self.order("KNOWN['925745']='00000000'"), [])
 
 
 class ExchangeMenuTests(unittest.TestCase):
@@ -507,6 +591,259 @@ class ExchangeConfirmTests(unittest.TestCase):
         self.assertIsNone(lua.eval('S.plan_ledger'))
         self.assertEqual(lua.eval('X4LAN_UI_TRADE.plan_undo(S,log)'), 0)
 
+    def open_together(self, own, orders):
+        """Each sender captures its own real slider, Confirm and both mode closes."""
+        opens, confirms = [], {}
+        for slot, partner, amount in orders:
+            events, _, sender = self.exchange(slot, partner, [('energycells', amount)])
+            self.assertEqual(len(events), 3)
+            opens.extend(f'{slot}:{e[1]}:{e[2]}' for e in values(sender.pushed)[:2])
+            confirms[slot] = [f'{slot}:{e[1]}:{e[2]}' for e in events]
+        lua, g = self.world()
+        lua.execute(f"own={own}")
+        lua.execute('''
+          -- The native trade scope refuses calls outside S.apply's replay phase.
+          local scope=gate.ui_trade_scope
+          gate.ui_trade_scope=function(k)
+            if BYPASS~=1 then return -1 end
+            return scope(k)
+          end
+          S=X4LAN_UI_REPLAY_CORE.session({gate=gate,C=C,env=env,log=log,mask=1024,coop=true,
+            own_slot=own,slots=8,slot_ships=function() return SLOT_SHIPS end,
+            notify=function(text) NOTES[#NOTES+1]=text end})
+          function play(t,rows) DUE={[t]=rows};S.apply(t) end
+        ''')
+        g.play(50, ';'.join(opens))
+        return lua, g, confirms
+
+    def test_trade_receipt_keeps_opposite_acceptances_after_the_tick_and_counters_agree(self):
+        # Both accept the first exchange. Only one accepts A's next four, the
+        # other accepts B's three. The two counters match again after step 192.
+        def replay(own, limits):
+            lua, g, orders = self.open_together(own, [(3, '400', 4), (1, '600', 4), (8, '700', 3)])
+            lua.execute('n=0;gate.sha256=function(s) n=n+1;return X4LAN_SHA256.digest(s) end')
+            self.assertNotIn('UIORDER_1:', g.S.frame(139))
+            receipts = {}
+            for tick, who, limit in zip((140, 177, 192), (3, 1, 8), (10, *limits)):
+                lua.execute(f"VC['500'].energycells={limit}")
+                g.play(tick, ';'.join(orders[who]))
+                receipts[tick] = g.S.trade.order_state()
+            counters = (g.S.trade.applied, g.S.trade.skipped)
+            for tick in (195, 235, 240, 99999):
+                receipts[tick] = g.S.frame(tick)
+                self.assertIn('|UIORDER_1:'+receipts[192][3:], receipts[tick])
+            self.assertEqual(g.n, 3)  # one update per order, none for idle frames or mode changes
+            return counters, receipts
+        left, a = replay(1, (6, 2))
+        right, b = replay(8, (3, 6))
+        self.assertEqual(left, right)
+        self.assertEqual(left[1], 1)
+        self.assertEqual(a[140], b[140])
+        for tick in (177, 192, 195, 235, 240, 99999):
+            self.assertNotEqual(a[tick], b[tick], tick)
+
+    def test_trade_receipt_uses_portable_order_and_outcome_instead_of_local_offer_number(self):
+        def play(own=1, slot=1, partner='600', amount=4, result='nil'):
+            lua, g, clicks = self.open_together(own, [(slot, partner, amount)])
+            lua.execute(f'''
+              NEXT={9100+own*100}
+              local stock=S.stock.AddTradeToShipQueue
+              S.stock.AddTradeToShipQueue=function(...) stock(...);return {result} end
+            ''')
+            g.play(177, ';'.join(clicks[slot]))
+            call, = [s for s in values(g.stock_calls) if s.startswith('AddTradeToShipQueue(')]
+            payload, = [event.split(':')[2] for event in clicks[slot] if event.startswith(f'{slot}:88:01')]
+            verdict = 'declined' if result == 'false' else 'applied'
+            raw = f'UIORDER_1::177:{slot}:{payload}:{verdict}'.encode('ascii')
+            self.assertEqual(g.S.trade.order_state(), 'v1:' + hashlib.sha256(raw).hexdigest())
+            return g.S.trade.order_state(), call
+        receipt, local = play()
+        other, remote = play(own=8, result='9302')
+        self.assertNotEqual(local, remote)
+        self.assertEqual(receipt, other)
+        for args in (dict(partner='700'), dict(amount=3), dict(slot=3), dict(result='false')):
+            self.assertNotEqual(receipt, play(**args)[0], args)
+
+    def test_order_receipt_resumes_exactly_on_join_and_resets_in_a_new_session(self):
+        lua, g, actions = self.open_together(1, [(1, '600', 4), (2, '700', 3)])
+        g.play(177, ';'.join(actions[1]))
+        saved = g.S.trade.order_state()
+        self.assertRegex(saved, '^v1:[a-f0-9]{64}$')
+        other, h, later = self.open_together(2, [(2, '700', 3)])
+        self.assertEqual(h.S.trade.order_state(), 'v1:')
+        other.globals().saved = saved
+        other.execute('S.trade.order_restore(saved);assert(not pcall(S.trade.order_restore,saved.."a"))')
+        self.assertEqual(h.S.trade.order_state(), saved)
+        g.play(192, ';'.join(actions[2]))
+        h.play(192, ';'.join(later[2]))
+        self.assertNotEqual(saved, g.S.trade.order_state())
+        self.assertEqual(g.S.trade.order_state(), h.S.trade.order_state())
+        lua.execute('S=trade_session(1,{coop=false})')
+        self.assertIsNone(g.S.trade.order_state)
+        self.assertNotIn('UIORDER_1:', g.S.frame(193))
+
+    def test_shared_hold_stays_open_until_last_close_and_honours_the_remaining_offer(self):
+        for units in (10, 11):
+            for own in (1, 2):
+                with self.subTest(units=units, own=own):
+                    lua, g, clicks = self.open_together(own, [(1, '600', 20), (2, '700', units)])
+                    g.play(60, ';'.join(clicks[1]+clicks[2]))
+                    orders = [c for c in values(g.stock_calls) if c.startswith('AddTradeToShipQueue(')]
+                    self.assertEqual(len(orders), 2 if units == 10 else 1)
+                    self.assertEqual(sum('cargo_reserved' in line for line in values(g.logs)), int(units == 11))
+                    self.assertNotIn('offer_changed', str(values(g.logs)))
+                    self.assertEqual(len(values(g.NOTES)), int(units == 11 and own == 2))
+                    self.assertTrue(lua.eval('next(VC)==nil'))
+
+    def test_three_dialogs_on_one_ship_can_close_out_of_order_or_cancel(self):
+        lua, g, clicks = self.open_together(8, [(1, '600', 20), (3, '400', 5), (8, '700', 5)])
+        # A cancelled menu and a duplicate close affect only their own two holds.
+        close = clicks[3][1:]
+        g.play(52, ';'.join(close+close))
+        self.assertTrue(lua.eval("VC['500'] and VC['600'] and VC['700'] and not VC['400']"))
+        g.play(53, ';'.join(clicks[8]))
+        self.assertTrue(lua.eval("VC['500'] and VC['600'] and not VC['700']"))
+        g.play(54, ';'.join(clicks[1]))
+        self.assertEqual(sum(s.startswith('AddTradeToShipQueue(') for s in values(g.stock_calls)), 2)
+        self.assertTrue(lua.eval('next(VC)==nil'))
+
+    def test_unconfirmed_preview_cannot_change_a_peers_booking_or_lose_the_second_click(self):
+        # A's booking is already on the way when B selects a quantity on the same hold.
+        # Only B has a local slider. Switching partners evicts B's original X4 offer ID.
+        for amount in (10, 11):
+            for own in (1, 2):
+                with self.subTest(amount=amount, own=own):
+                    lua, g, clicks = self.open_together(own, [(1, '600', 20), (2, '700', amount)])
+                    if own == 2:
+                        lua.execute('''
+                          S.inventory=X4LAN_UI_INVENTORY_CORE.session({gate=gate,C=C,ffi=ffi,env=env,log=log,
+                            replay=S,own_slot=own,trade=true,menus=function() return {} end})
+                          ORDERS={};LOCAL=1
+                          LIST=env.GetWareExchangeTradeList(make_id('500'),make_id('700'))
+                          slide('500','700',LIST,'energycells',%d)
+                          LOCAL=0
+                        ''' % amount)
+                        self.assertEqual(lua.eval("VC['500'].energycells"), 30-amount)
+                    g.play(60, ';'.join(clicks[1]))
+                    self.assertEqual(g.BYPASS, 0)
+                    self.assertNotIn('no_faction', str(values(g.logs)))
+                    orders = [c for c in values(g.stock_calls) if c.startswith('AddTradeToShipQueue(')]
+                    self.assertEqual(len(orders), 1)
+                    self.assertEqual(lua.eval("X4LAN_UI_REPLAY_CORE.remaining(S.trade.reserved,'500:energycells',60,60)"), 10)
+                    self.assertEqual(values(g.NOTES), [])
+                    if own == 2:
+                        lua.execute("LOCAL=1;confirm('500','700');LOCAL=0")
+                        self.assertEqual([f'2:{e[1]}:{e[2]}' for e in values(g.pushed)], clicks[2])
+
+    def test_local_cancel_removes_the_preview_before_its_close_is_delivered(self):
+        lua, g, clicks = self.open_together(2, [(1, '600', 20), (2, '700', 11)])
+        lua.execute('''
+          S.inventory=X4LAN_UI_INVENTORY_CORE.session({gate=gate,C=C,ffi=ffi,env=env,log=log,
+            replay=S,own_slot=own,trade=true,menus=function() return {} end})
+          ORDERS={};LOCAL=1
+          LIST=env.GetWareExchangeTradeList(make_id('500'),make_id('700'))
+          slide('500','700',LIST,'energycells',11)
+          env.SetVirtualCargoMode(make_id('500'),false)
+          env.SetVirtualCargoMode(make_id('700'),false)
+          LOCAL=0
+        ''')
+        self.assertEqual(g.BYPASS, 0)
+        self.assertEqual(lua.eval("VC['500'].energycells"), 30)
+        self.assertEqual(lua.eval("VC['700'].energycells"), 0)
+        self.assertIsNone(g.S.trade.shown_exchange)
+        self.assertEqual([f'2:{e[1]}:{e[2]}' for e in values(g.pushed)], clicks[2][1:])
+        g.play(60, ';'.join(clicks[1]))
+        self.assertEqual(sum(s.startswith('AddTradeToShipQueue(') for s in values(g.stock_calls)), 1)
+        g.play(61, ';'.join(clicks[2][1:]))
+        self.assertTrue(lua.eval('next(VC)==nil and next(S.trade.planning)==nil'))
+
+    def test_two_pilots_reserve_only_the_available_stock(self):
+        # Two different ships see the same offer. As in X4 the other planning copy is still full.
+        for stock, late, expected in ((1, False, 1), (2, False, 2), (1, True, 1)):
+            for own in (1, 2):
+                with self.subTest(stock=stock, late=late, own=own):
+                    lua, g = self.world()
+                    lua.execute(f"stock={stock};own={own};late={str(late).lower()}")
+                    lua.execute('''
+                      S=X4LAN_UI_REPLAY_CORE.session({gate=gate,C=C,env=env,log=log,mask=1024,coop=true,
+                        own_slot=own,slots=2,slot_ships=function() return SLOT_SHIPS end,
+                        notify=function(text) NOTES[#NOTES+1]=text end})
+                      VC={['500']={},['400']={},['600']={energycells=stock}}
+                      LOCAL=1
+                      for _,ship in ipairs({'500','400'}) do
+                       local list=env.GetWareExchangeTradeList(make_id(ship),make_id('600'))
+                       env.AddTradeToShipQueue(list[1].id,env.ConvertStringTo64Bit(ship),1,false)
+                      end
+                      LOCAL=0
+                      local function section(t,h) return string.format('01%02x000158%02x',t,#h/2)..h end
+                      local a,b=pushed[1][2],pushed[2][2]
+                      local wire=S.section()
+                      wire.apply(50,{section(47,a),not late and section(47,b) or ''})
+                      DUE={[50]='1:88:'..a..(late and '' or ';2:88:'..b)}
+                      S.apply(50)
+                      if late then
+                       wire.apply(51,{'',section(48,b)})
+                       DUE[51]='2:88:'..b;S.apply(51)
+                      end
+                    ''')
+                    self.assertEqual(len(values(g.stock_calls)), expected)
+                    self.assertEqual(len(values(g.NOTES)), int(own == 2 and expected == 1))
+                    self.assertEqual(sum('cargo_reserved' in line for line in values(g.logs)), 2-expected)
+
+    def test_overlapping_exchanges_share_the_offered_remainder_in_both_directions(self):
+        # Ten in the hold, six left after planned trades. The quote may also shrink in transit.
+        for remaining, expected, notices in ((6, [('500', '4'), ('400', '2'), ('400', '1')], (0, 1)),
+                                             (3, [('600', '3'), ('400', '1')], (1, 1))):
+            for own in (1, 2):
+                with self.subTest(remaining=remaining, own=own):
+                    lua, g = self.world()
+                    g.own, g.remaining = own, remaining
+                    lua.execute('''
+                      local data=env.GetComponentData
+                      REAL['600']={energycells=10,claytronics=1}
+                      env.GetComponentData=function(id,key)
+                        if key=='cargo' then return REAL[DEC(id)] end
+                        return data(id,key)
+                      end
+                      S=trade_session(own,{coop=true})
+                      VC={['500']={},['400']={},['600']={energycells=6,claytronics=1}}
+                      local function move(ship,partner,ware,n)
+                        for _,row in ipairs(env.GetWareExchangeTradeList(make_id(ship),make_id(partner))) do
+                          if row.ware==ware then
+                            env.AddTradeToShipQueue(row.id,env.ConvertStringTo64Bit(ship),n,false)
+                          end
+                        end
+                      end
+                      LOCAL=1
+                      move('500','600','energycells',4)
+                      move('600','400','energycells',3)
+                      move('400','600','energycells',2)
+                      move('400','600','claytronics',1)
+                      LOCAL=0
+                      VC['600'].energycells=remaining
+                      local wire=S.section()
+                      local function step(t,a,b)
+                        local rows,due={'',''},{}
+                        for slot,i in ipairs({a,b}) do
+                          if i then
+                            local h=pushed[i][2]
+                            rows[slot]=string.format('01%02x000158%02x',t-4,#h/2)..h
+                            due[#due+1]=slot..':88:'..h
+                          end
+                        end
+                        wire.apply(t,rows)
+                        DUE={[t]=table.concat(due,';')}
+                        S.apply(t)
+                      end
+                      step(50,1,2)
+                      step(51,false,3)
+                      step(52,false,4)
+                    ''')
+                    self.assertEqual([re.search(r';id:(\d+);(\d+);', call).groups()
+                                      for call in values(g.stock_calls)], expected)
+                    self.assertEqual(sum('cargo_reserved' in line for line in values(g.logs)), 4-len(expected))
+                    self.assertEqual(len(values(g.NOTES)), notices[own-1])
+
     def test_a_scripted_exchange_without_sliders_is_as_before(self):
         events, lua, g = self.exchange(3, '700', [])
         self.assertEqual(events[-2:][0][2][:2], '0b')                            # only the close's modes
@@ -515,7 +852,411 @@ class ExchangeConfirmTests(unittest.TestCase):
         self.assertEqual([x for x in values(g.logs) if 'UI_REPLAY_REFUSED' in x], [])
 
 
+class OperatingBudgetTests(unittest.TestCase):
+    """The logical overview fixes a target. Map/account transfers remain relative."""
+
+    WORLD = r"""
+      BAL={['300']=0,['400']=500}; MIN={['300']=17}; MAX={['300']=19}; WALLET=39386122
+      SLOT_SHIPS['103']=3;SLOT_SHIPS['108']=8;OWNERS['103']='player';OWNERS['108']='player'
+      gate.ui_trade_money=function() return WALLET*100 end
+      C.IsComponentClass=function(id,class) return class=='station' and BAL[DEC(id)]~=nil end
+      local get=env.GetComponentData
+      env.GetComponentData=function(id,key,...)
+        local d=DEC(id)
+        if key=='money' then return BAL[d],OWNERS[d]=='player' end
+        return get(id,key,...)
+      end
+      local function move(amount,id)
+        if DECLINE then return false end
+        local d=DEC(id)
+        BAL[d]=BAL[d]+amount;WALLET=WALLET-amount
+        stock_calls[#stock_calls+1]='move:'..d..':'..amount
+      end
+      env.TransferPlayerMoneyTo=move
+      env.TransferMoneyToPlayer=function(amount,id) return move(-amount,id) end
+      env.SetMaxBudget=function(id,amount) MAX[DEC(id)]=amount;stock_calls[#stock_calls+1]='max:'..DEC(id) end
+      env.SetMinBudget=function(id,amount) MIN[DEC(id)]=amount;stock_calls[#stock_calls+1]='min:'..DEC(id) end
+      M={name='StationOverviewMenu',containerid=make_id('300')}
+      local function set(target)
+        local id=M.containerid
+        local change=target-env.GetComponentData(id,'money')
+        env.SetMaxBudget(id,target*3/2)
+        if BROKEN then error('interrupted') end
+        env.SetMinBudget(OTHER or id,target)
+        if change>0 then env.TransferPlayerMoneyTo(change,id) else env.TransferMoneyToPlayer(-change,id) end
+        if EXTRA then env.SetMaxBudget(id,target*2) end
+        M.newAccountValue=nil
+      end
+      function M.buttonAccountConfirm() if M.newAccountValue then set(M.newAccountValue) end end
+      function M.buttonAccountToEstimate() set(ESTIMATE) end
+      function press(target,id)
+        LOCAL=1;M.containerid=make_id(id or '300');M.newAccountValue=target
+        if target then M.buttonAccountConfirm() else M.buttonAccountToEstimate() end
+        LOCAL=0
+      end
+      function land(t,...)
+        local parts={}
+        for _,v in ipairs({...}) do
+          local event=pushed[v[2]]
+          parts[#parts+1]=v[1]..':'..event[1]..':'..event[2]
+        end
+        DUE={[t]=table.concat(parts,';')};S.apply(t)
+      end
+      function arm(own,coop)
+        S=X4LAN_UI_REPLAY_CORE.session{gate=gate,C=C,env=env,log=log,mask=1024,slot_ships=function() return SLOT_SHIPS end,
+          own_slot=own,slots=8,coop=coop,menus=function() return env.Menus end,
+          notify=function(text) NOTES[#NOTES+1]=text end,say=function(kind,text) SAID[#SAID+1]=text end}
+      end
+    """
+
+    def world(self, own=1):
+        lua, g = client(True)
+        lua.execute(self.WORLD)
+        lua.execute(f"arm({own},true);env.Menus={{M}};S.frame(1)")
+        return lua, g
+
+    def test_delayed_old_overview_cannot_overwrite_either_limit_then_same_delta_is_valid(self):
+        for own in (1, 2):
+            lua, g = self.world(own)
+            lua.execute("press(100000);press(200000)")
+            self.assertEqual(values(g.stock_calls), [])
+            self.assertEqual([(x[1], x[2][:4]) for x in values(g.pushed)], [(88, '09ff')]*2)
+            lua.execute("land(97,{2,1});land(100,{1,2})")
+            self.assertEqual((g.BAL['300'], g.MIN['300'], g.MAX['300'], g.WALLET), (100000, 100000, 150000, 39286122))
+            self.assertEqual(len(values(g.stock_calls)), 3)
+            self.assertEqual(len(values(g.NOTES)), int(own == 1))
+            self.assertEqual(len(values(g.SAID)), int(own == 1))
+            if own == 1:
+                self.assertIn('station balance changed', g.NOTES[1])
+            lua.execute("press(200000);land(111,{1,3})")
+            self.assertEqual((g.BAL['300'], g.MIN['300'], g.MAX['300'], g.WALLET), (200000, 200000, 300000, 39186122))
+            self.assertEqual((g.S.trade.captured, g.S.trade.applied, g.S.trade.skipped), (3, 2, 1))
+            self.assertEqual([x for x in values(g.logs) if x.startswith('UI_REPLAY_APPLIED ')], [
+                'UI_REPLAY_APPLIED tick=97 slot=2 op=88 result=applied what=SetMaxBudget budget_set station=300 before=0 target=100000',
+                'UI_REPLAY_APPLIED tick=100 slot=1 op=88 result=refused what=SetMaxBudget budget_changed station=300 before=0 target=200000 current=100000',
+                'UI_REPLAY_APPLIED tick=111 slot=1 op=88 result=applied what=SetMaxBudget budget_set station=300 before=100000 target=200000'])
+
+    def test_same_step_competition_and_long_delay_include_other_stations_estimates_and_withdrawals(self):
+        for own in (1, 2, 3, 8):
+            lua, g = self.world(own)
+            lua.execute("""
+                BAL['300']=400;press(200);press(200);press(500);ESTIMATE=300;press(nil,'400');press(50)
+                land(101,{1,1},{2,2},{3,3},{8,4})
+                land(50001,{8,5})
+            """)
+            self.assertEqual(values(g.results), ['101:1', '101:0', '101:0', '101:1', '50001:0'])
+            self.assertEqual((g.BAL['300'], g.MIN['300'], g.MAX['300']), (200, 200, 300))
+            self.assertEqual((g.BAL['400'], g.MIN['400'], g.MAX['400']), (300, 300, 450))
+            self.assertEqual(g.WALLET, 39386522)
+            self.assertEqual(len(values(g.NOTES)), int(own != 1))
+            self.assertEqual(sum('budget_reached' in x for x in values(g.logs)), 1)
+            self.assertEqual(sum('budget_changed' in x for x in values(g.logs)), 2)
+            # Even after a long delay a quote which still matches may be applied.
+            lua.execute("press(0);land(90001,{8,6})")
+            self.assertEqual((g.BAL['300'], g.MIN['300'], g.MAX['300']), (0, 0, 0))
+
+    def test_click_reads_balance_afresh_and_zero_delta_can_still_set_limits(self):
+        lua, g = self.world()
+        lua.execute("""
+            M.newAccountValue=150;BAL['300']=149.99;WALLET=0.01
+            LOCAL=1;M.buttonAccountConfirm();LOCAL=0;land(70,{1,1})
+            BAL['300']=77.01;ESTIMATE=77.01;press(nil);land(71,{1,2})
+        """)
+        self.assertEqual(values(g.results), ['70:1', '71:1'])
+        self.assertEqual((g.BAL['300'], g.MIN['300'], g.MAX['300'], g.WALLET), (77.01, 77.01, 77.01*3/2, 0))
+        self.assertEqual([x for x in values(g.stock_calls) if x.startswith('move:')], ['move:300:0.01'])
+        self.assertIn('before=149.99 target=150', '\n'.join(values(g.logs)))
+
+    def test_portable_reference_and_one_shared_wallet_across_two_stations(self):
+        source, sender = self.world(2)
+        source.execute("WALLET=100;press(60);press(560,'400')")
+        for own in (1, 2):
+            lua, g = self.world(own)
+            g.a, g.b = sender.pushed[1][2], sender.pushed[2][2]
+            lua.execute("""
+                WALLET=100
+                -- A late joiner's game has a different runtime ID for the first station.
+                local resolve=gate.ui_replay_resolve
+                gate.ui_replay_resolve=function(ref)
+                  if ref:sub(17)=='55667788' then return '700' end
+                  return resolve(ref)
+                end
+                BAL['700']=0;OWNERS['700']='player'
+                MIN['400']=70;MAX['400']=105
+                local function section(h) return string.format('012f000158%02x',#h/2)..h end
+                assert(S.section().apply(50,{section(a),section(b)})=='ui=2')
+                DUE={[50]='1:88:'..a..';2:88:'..b};S.apply(50)
+            """)
+            self.assertEqual(values(g.results), ['50:1', '50:0'])
+            self.assertEqual((g.BAL['300'], g.BAL['700'], g.MIN['700'], g.MAX['700']), (0, 60, 60, 90))
+            self.assertEqual((g.WALLET, g.BAL['400'], g.MIN['400'], g.MAX['400']), (40, 500, 70, 105))
+            self.assertEqual((len(values(g.NOTES)), len(values(g.SAID))), (int(own == 2),)*2)
+            self.assertTrue(any('insufficient_funds source=company' in line for line in values(g.logs)))
+
+    def test_unavailable_money_identity_or_functions_leave_the_whole_click_unapplied(self):
+        for change in ("WALLET=99.99", "OWNERS['300']='argon'", "KNOWN['300']=nil", "BAL['300']=nil",
+                       "DECLINE=true", "S.stock.SetMinBudget=nil", "S.stock.SetMaxBudget=nil", "WALLET=0/0",
+                       "C.IsComponentClass=function() return false end", "S.stock.TransferPlayerMoneyTo=function() end",
+                       "gate.ui_trade_scope=function() return -1 end", "gate.ui_trade_money=function() return nil end"):
+            with self.subTest(change=change):
+                lua, g = self.world()
+                lua.execute(f"press(100);{change};land(101,{{1,1}})")
+                self.assertEqual(values(g.results), ['101:0'])
+                self.assertEqual(values(g.stock_calls), [])
+                self.assertEqual((g.MIN['300'], g.MAX['300']), (17, 19))
+                self.assertEqual(len(values(g.NOTES)), 1)
+                self.assertEqual(len(values(g.SAID)), 1)
+
+    def test_send_refusal_and_unexpected_stock_error_are_never_reported_as_success(self):
+        lua, g = self.world()
+        lua.execute("PUSH_RESULT=0;press(250);PUSH_RESULT=nil")
+        self.assertEqual((g.S.trade.captured, g.S.trade.refused), (0, 1))
+        self.assertEqual(values(g.stock_calls), [])
+        self.assertEqual(len(values(g.NOTES)), 1)
+        lua.execute("press(250);S.stock.SetMaxBudget=function() error('engine failure') end;land(51,{1,2})")
+        self.assertEqual(g.FAILED, 'ui_budget_apply')
+        self.assertEqual(values(g.results), ['51:0'])
+        self.assertIn('could not complete', g.NOTES[2])
+
+    def test_malformed_confirmation_cannot_fall_back_to_a_single_setter(self):
+        lua, g = self.world()
+        lua.execute("""
+            local id=make_id('300')
+            local function send(marker,...)
+              local hex=X4LAN_UI_REPLAY_CORE.encode_call({...},select('#',...),S.ctx)
+              pushed[#pushed+1]={88,'09'..marker..hex}
+              land(100+#pushed,{1,#pushed})
+            end
+            send('ff',id,150)
+            send('',id,150,100,0,100)
+            send('ff',id,150,100,0,100,0)
+            send('ff',id,149,100,0,100)
+            send('ff',id,150,100,0,99)
+            send('ff',id,150,100,0,-100)
+            send('ff',id,-15,-10,0,-10)
+            send('ff',id,0.0015,0.001,0,0.001)
+            send('ff',300,150,100,0,100)
+            send('ff',id,1.5e20,1e20,0,1e20)
+            press(100)
+            pushed[#pushed][2]=pushed[#pushed][2]:sub(1,-3)
+            land(150,{1,#pushed})
+        """)
+        self.assertEqual(values(g.stock_calls), [])
+        self.assertEqual(g.S.trade.skipped, 11)
+        self.assertEqual(g.FAILED, 'ui_lua_decode')
+
+    def test_partial_click_and_wrong_station_send_nothing_and_relative_transfers_are_unchanged(self):
+        lua, g = self.world()
+        lua.execute("""
+            BROKEN=true;assert(not pcall(press,100));BROKEN=nil;LOCAL=0
+            OTHER=make_id('400');press(100);OTHER=nil
+            EXTRA=true;press(100);EXTRA=nil
+            arm(1,true)
+            LOCAL=1;local id=make_id('300')
+            env.SetMaxBudget(id,150);env.SetMinBudget(id,100);env.TransferPlayerMoneyTo(100,id)
+            LOCAL=0;BAL['300']=50;land(50,{1,1},{1,2},{1,3})
+        """)
+        self.assertEqual([x[2][:4] for x in values(g.pushed)], ['0902', '0802', '0202'])
+        self.assertEqual(g.BAL['300'], 150)
+        self.assertIsNone(lua.eval('env.X4LAN_RESTRICTED_INSIDE'))
+        lua.execute("arm(1,false);press(200)")
+        self.assertEqual([x[2][:4] for x in values(g.pushed)[3:]], ['0902', '0802', '0202'])
+
+
 class ApplyTests(unittest.TestCase):
+    def test_two_identical_purchases_are_distinct_but_retransmission_does_not_restore_clicks(self):
+        lua, g = client(coop=True)
+        lua.execute('''
+          local initial=env.GetTradeList
+          env.GetTradeList=function(...)
+           local offers=initial(...)
+           offers[1].amount=2
+           return offers
+          end
+          S=trade_session(2,{coop=true})
+          LOCAL=1
+          env.AddTradeToShipQueue(make_id('9001'),env.ConvertStringTo64Bit('500'),1,false)
+          LOCAL=0
+          local wire=S.section()
+          local x=pushed[1][2]
+          local item=string.format('58%02x',#x/2)..x
+          local first='012f0002'..item..item
+          wire.apply(50,{first,''})
+          DUE={[50]='1:88:'..x..';1:88:'..x,[51]='2:88:'..x,[55]='1:88:'..x}
+          S.apply(50)
+          -- The native ring accepts an identical retransmission without a second due event.
+          -- The source tracker must not reuse its old send tick for the fresh click at 52.
+          wire.apply(50,{first,''})
+          wire.apply(51,{'','01300001'..item})
+          S.apply(51)
+          wire.apply(55,{'01340001'..item,''})
+          S.apply(55)
+        ''')
+        self.assertEqual(values(g.results), ['50:1', '50:1', '51:0', '55:1'])
+        self.assertEqual(len(values(g.stock_calls)), 3)
+        self.assertEqual(len(set(values(g.stock_calls))), 1)
+        self.assertEqual(len(values(g.NOTES)), 1)
+
+    def test_removing_an_offer_protects_both_calls_against_a_stale_slider(self):
+        # Two stock menu callbacks. The stale slider would restore BOTH the limit and the offer.
+        # Verify the same decision at the wrap of the wire clock and on the eighth pilot's client.
+        for delay in (0, 1, 29):
+            for own in (1, 2, 8):
+                with self.subTest(delay=delay, own=own):
+                    lua, g = client(coop=True)
+                    lua.execute(f'own={own};late={delay}')
+                    lua.execute('''
+                      SLOT_SHIPS['500']=8
+                      S=trade_session(own,{coop=true})
+                      local wire=S.section()
+                      local t=65536
+                      local function edit(op,station,ware,arg)
+                       return op..gate.ui_replay_ref(station)..string.format('%02x',#ware)..
+                        X4LAN_UI_REPLAY_CORE.bin2hex(ware)..arg
+                      end
+                      local function submit(slot,source,now,events)
+                       local payload=string.format('01%02x%02x%02x',source%256,math.floor(source/256)%256,#events)
+                       for _,h in ipairs(events) do
+                        payload=payload..string.format('59%02x',#h/2)..h
+                        DUE[now]=(DUE[now] or '')..slot..':89:'..h..';'
+                       end
+                       local slots={'','','','','','','',''}
+                       slots[slot]=payload
+                       wire.apply(now,slots)
+                      end
+                      local remove={edit('05','300','ore',''),edit('01','300','ore','00')}
+                      local slider={edit('03','300','ore','50000000'),edit('01','300','ore','01')}
+                      DUE={}
+                      submit(1,t-3,t,remove)
+                      if late>0 then S.apply(t) end
+                      submit(2,t-1,t+late,slider)
+                      submit(8,t-1,t+late,{edit('04','300','ore','11000000'),edit('02','300','ore','01'),
+                        edit('03','400','ore','33000000'),edit('03','300','ice','22000000')})
+                      S.apply(t+late)
+                      -- An identical slider click made after the removal is a fresh edit.
+                      submit(2,t+late+1,t+late+4,slider)
+                      S.apply(t+late+4)
+                    ''')
+                    self.assertEqual([x[-1] for x in values(g.results)], list('1100111111'))
+                    self.assertEqual([x[:4] for x in values(g.runs)],
+                                     ['1:05', '1:01', '8:04', '8:02', '8:03', '8:03', '2:03', '2:01'])
+                    refusals = [s.split('what=')[1] for s in values(g.logs) if 'op=89 result=refused' in s]
+                    self.assertEqual(refusals, ['SetContainerBuyLimitOverride setting_changed',
+                                                'SetContainerWareIsBuyable setting_changed'])
+                    self.assertEqual(len(values(g.NOTES)), int(own == 2))
+                    self.assertEqual([s.split('|')[0] for s in values(g.SAID)], ['trade_refused'] if own == 2 else [])
+
+    def test_only_successful_coop_edits_reserve_the_offer(self):
+        for coop, failed in ((True, True), (False, False), (True, False)):
+            with self.subTest(coop=coop, failed=failed):
+                lua, g = client(coop=True)
+                lua.execute(f'own=2;coop={str(coop).lower()};failed={str(failed).lower()}')
+                lua.execute('''
+                  S=trade_session(own,{coop=coop})
+                  local run=gate.ui_trade_run
+                  gate.ui_trade_run=function(slot,h)
+                   if failed and slot==1 then return 0,'gone' end
+                   return run(slot,h)
+                  end
+                  local ref=gate.ui_replay_ref('300')..'036f7265'
+                  DUE={[50]='1:89:04'..ref..'01000000;2:89:06'..ref..';2:89:02'..ref..'00'}
+                  S.apply(50)
+                ''')
+                self.assertEqual([x[:4] for x in values(g.runs)], ([] if failed else ['1:04']) +
+                                 (['2:06', '2:02'] if failed or not coop else []))
+                self.assertEqual(len(values(g.NOTES)), int(coop and not failed))
+
+    def test_company_cannot_overbook_the_same_station_offer(self):
+        # A buys 180 of 181. B's competing 180 cannot silently become 1. An explicit 1 is valid.
+        # Two ships also race to meet the last 66 of demand. An unrelated trade is unaffected.
+        for delayed in (False, True):
+            for own in (1, 2):
+                with self.subTest(delayed=delayed, own=own):
+                    lua, g = client(coop=True)
+                    lua.execute(f"own={own};delayed={str(delayed).lower()}")
+                    lua.execute('''
+                      local initial=env.GetTradeList
+                      local amounts={181,66}
+                      env.GetTradeList=function(...)
+                        local rows=initial(...)
+                        for k,row in ipairs(rows) do row.amount=amounts[k] end
+                        return rows
+                      end
+                      S=trade_session(own,{coop=true})
+                      LOCAL=1
+                      local a,b=env.ConvertStringTo64Bit('500'),env.ConvertStringTo64Bit('400')
+                      env.AddTradeToShipQueue(make_id('9001'),a,180,false)
+                      env.AddTradeToShipQueue(make_id('9001'),b,180,false)
+                      env.AddTradeToShipQueue(make_id('9002'),a,66,false)
+                      env.AddTradeToShipQueue(make_id('9002'),b,66,false)
+                      env.AddTradeToShipQueue(make_id('9001'),b,1,false)
+                      LOCAL=0
+                      local wire=S.section()
+                      local function section(t,h) return string.format('01%02x000158%02x',t,#h/2)..h end
+                      local function pair(t,first,second)
+                       local x,y=pushed[first][2],pushed[second][2]
+                       wire.apply(t,{section(t-3,x),not delayed and section(t-3,y) or ''})
+                       DUE={[t]='1:88:'..x..(delayed and '' or ';2:88:'..y)}
+                       S.apply(t)
+                       if delayed then
+                        wire.apply(t+1,{'',section(t-2,y)})
+                        DUE[t+1]='2:88:'..y;S.apply(t+1)
+                       end
+                      end
+                      pair(50,1,2)
+                      pair(56,3,4)
+                      amounts[1]=1
+                      DUE[80]='2:88:'..pushed[5][2];S.apply(80)
+                    ''')
+                    calls = values(g.stock_calls)
+                    self.assertEqual(len(calls), 3, calls)
+                    self.assertIn(';id:500;180;', calls[0])
+                    self.assertIn(';id:500;66;', calls[1])
+                    self.assertIn(';id:400;1;', calls[2])
+                    self.assertEqual(len(values(g.NOTES)), 2 if own == 2 else 0)
+
+    def test_conflicting_price_edits_preserve_the_first_then_accept_a_fresh_change(self):
+        # A solar plant, two open menus. A separate side, ware or storage limit must remain editable.
+        for delayed in (False, True):
+            for own in (1, 2):
+                with self.subTest(delayed=delayed, own=own):
+                    lua, g = client(coop=True)
+                    lua.execute(f"own={own};delayed={str(delayed).lower()}")
+                    lua.execute('''
+                      S=X4LAN_UI_REPLAY_CORE.session({gate=gate,C=C,env=env,log=log,mask=1024,coop=true,
+                        own_slot=own,slots=2,slot_ships=function() return SLOT_SHIPS end,
+                        notify=function(text) NOTES[#NOTES+1]=text end})
+                      LOCAL=1
+                      local st=env.ConvertStringTo64Bit('300')
+                      env.SetContainerWarePriceOverride(st,'energycells',false,14)
+                      env.SetContainerWarePriceOverride(st,'energycells',false,19)
+                      env.SetContainerWarePriceOverride(st,'energycells',true,13)
+                      env.SetContainerWarePriceOverride(st,'ore',false,45)
+                      env.SetContainerStockLimitOverride(st,'energycells',5000)
+                      env.ClearContainerWarePriceOverride(st,'energycells',false)
+                      LOCAL=0
+                      local wire=S.section()
+                      local function section(t,h) return string.format('01%02x000158%02x',t,#h/2)..h end
+                      local a,b=pushed[1][2],pushed[2][2]
+                      wire.apply(50,{section(47,a),not delayed and section(47,b) or ''})
+                      DUE={[50]='1:88:'..a..(delayed and '' or ';2:88:'..b)}
+                      S.apply(50)
+                      if delayed then
+                       wire.apply(51,{'',section(48,b)})
+                       DUE[51]='2:88:'..b;S.apply(51)
+                      end
+                      DUE[52]='2:88:'..pushed[3][2]..';2:88:'..pushed[4][2]..';2:88:'..pushed[5][2]
+                      S.apply(52)
+                      wire.apply(56,{'',section(53,pushed[6][2])})
+                      DUE[56]='2:88:'..pushed[6][2];S.apply(56)
+                    ''')
+                    calls = values(g.stock_calls)
+                    self.assertEqual(len(calls), 5, calls)
+                    self.assertIn(';false;14)', calls[0])
+                    self.assertTrue(calls[-1].startswith('ClearContainerWarePriceOverride'))
+                    self.assertEqual(len(values(g.NOTES)), int(own == 2))
+                    self.assertEqual(sum('setting_changed' in line for line in values(g.logs)), 1)
+
     def capture_and_apply(self, code, slot=2, coop=False, at_apply=''):
         """Client `slot` captures; both clients apply the event at tick 50: their stock calls and results."""
         lua, g = client(coop)
@@ -612,10 +1353,11 @@ class ApplyTests(unittest.TestCase):
                     notes = values(g.NOTES)
                     self.assertEqual(len(notes), 1)
                     self.assertIn('no ship', notes[0])
+                    self.assertEqual({s.split('|')[0] for s in values(g.SAID)}, {'trade_refused'})
                     # another client applies the same skip silently
                     other, h = client(coop)
                     other.execute(f"SLOT_SHIPS={{['100']=1}};S=trade_session(1);DUE={{[150]='{due}'}};S.apply(150)")
-                    self.assertEqual(values(h.NOTES), [])
+                    self.assertEqual((values(h.NOTES), values(h.SAID)), ([], []))
                     # refused at the click (the native queue said no): its line at once
                     lua.execute(f"S=trade_session({k});PUSH_RESULT=0;S.tick=400;LOCAL=1;{deposit};LOCAL=0;PUSH_RESULT=nil")
                     notes = values(g.NOTES)
@@ -780,7 +1522,7 @@ class ApplyTests(unittest.TestCase):
                     for here in (1, k):
                         other, h = client()
                         other.execute(world)
-                        other.execute(f"S=trade_session({here});{after};DUE={{[50]='{k}:{pushed[0][1]}:{pushed[0][2]}'}};S.apply(50)")
+                        other.execute(f"S=trade_session({here});{after or 'do end'};DUE={{[50]='{k}:{pushed[0][1]}:{pushed[0][2]}'}};S.apply(50)")
                         self.assertEqual(other.eval('SCOPE'), 'player')                  # the company's view is closed again, refused or not
                         out.append((values(h.stock_calls), values(h.results), [x for x in values(h.logs) if 'UI_REPLAY_APPLIED' in x][0]))
                     self.assertEqual(out[0], out[1])
@@ -1018,7 +1760,7 @@ class FrameTests(unittest.TestCase):
 
     def test_an_order_nobody_carried_out_says_so_to_the_player_who_gave_it(self):
         """29 Dec: 78 skipped orders and no word. One chat line's text for this client's own player; for another's nothing."""
-        for own, said in ((2, ["order_refused|Your order was not carried out: you have no ship right now."]), (1, [])):
+        for own, said in ((2, ["trade_refused|Your order was not carried out: you have no ship right now."]), (1, [])):
             with self.subTest(own=own):
                 lua, g = client()
                 lua.execute(f"S=trade_session({own});SLOT_SHIPS={{['100']=1}};gate.ui_trade_subject=function() return '300' end;DUE={{[50]='2:89:00'}};S.apply(50)")
@@ -1210,6 +1952,23 @@ class ProbeTests(unittest.TestCase):
         cfg = dict(native_gate_pilot_present=True, native_gate_runtime_ids=True, native_gate_ui_replay=['travel', 'trade'])
         cfg.update(extra)
         return [self.stock.StockClient(k, slots_all=True, prelude=prelude, **cfg) for k in (1, 2)]
+
+    def test_join_provider_restores_coop_trade_history_before_the_next_full_digest(self):
+        join = (ROOT/'tools/dev/native_gate_join_core.lua').read_text(encoding='utf-8')
+        clients = self.clients(prelude=PROBE_TRADE+'\n'+join)
+        # StockClient reloads the interface. Its first tick installs the game's
+        # provider, replacing the one used before loading the save.
+        inputs = self.stock.run(clients, 1)[1]
+        for c in clients:
+            c.lua.execute('''
+              local provider=X4LAN_JOIN_CORE.providers.trade_orders
+              assert(provider.save()=='v1:')
+              provider.restore('v1:'..string.rep('f',64))
+            ''')
+        for c in clients:
+            c.tick(2, inputs)
+            self.assertEqual(c.errors(), [])
+            self.assertIn('|UIORDER_1:'+'f'*64, c.values('hashes')[-1])
 
     def test_the_family_arms_with_its_pins_first_and_joins_the_receipt(self):
         clients = self.clients()

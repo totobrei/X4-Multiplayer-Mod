@@ -129,6 +129,25 @@ class MenusTest(unittest.TestCase):
         ''')
         self.assertEqual(out, 'update|update|update|update,left,right|update|1')
 
+    def test_peer_queue_edit_redraws_only_the_relevant_map_after_the_step(self):
+        out = self.run_lua(r'''
+          local U=session(true)
+          U.frame(10)
+          U.order_changed(2,4242,10)
+          U.order_changed(1,9898,10)
+          U.frame(11);map.onUpdate()
+          U.order_changed(1,4242,11)
+          U.order_changed(1,'4242',11)
+          U.frame(11);map.onUpdate()
+          map.noupdate=true;U.frame(12);map.onUpdate()
+          map.noupdate=false;U.frame(13);map.onUpdate()
+          U.order_changed(1,4242,13)
+          map.infoSubmenuObject=9999
+          U.frame(14);map.onUpdate()
+          return table.concat(calls,',')..'|'..U.draws..'|'..U.own_applied
+        ''')
+        self.assertEqual(out, 'update,update,update,update,left,update|1|0')
+
     def test_events_are_drawn_again_after_md_had_its_turn_and_the_dock_menu_too(self):
         out = self.run_lua(r'''
           local U=session(true)

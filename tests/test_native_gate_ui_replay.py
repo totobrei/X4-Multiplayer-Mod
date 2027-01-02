@@ -101,7 +101,7 @@ HARNESS = r'''
       fleet=extra and extra.fleet,fleet_tick=extra and extra.fleet_tick,saved_lua=extra and extra.saved_lua,queue_of=extra and extra.queue_of,
       local_mark=extra and extra.local_mark,present=extra and extra.present,min_hull=extra and extra.min_hull,slots=extra and extra.slots,
       slot_lua=extra and extra.slot_lua,own_slot=extra and extra.own_slot,notify=extra and extra.notify,
-      ship_apart=extra and extra.ship_apart}
+      ship_apart=extra and extra.ship_apart,coop=extra and extra.coop}
     return X4LAN_UI_REPLAY_CORE.session(p)
   end
 '''
@@ -180,6 +180,39 @@ class CodecTests(unittest.TestCase):
 
 
 class SessionTests(unittest.TestCase):
+    def test_pending_coop_orders_cannot_follow_a_ship_to_its_buyer(self):
+        for own in (1, 2):
+            lua, g = client()
+            lua.execute('''
+              notices={};noted={};owner='player'
+              env.GetComponentData=function(id,key)
+                assert(key=='owner')
+                return tonumber(id)==100 and owner or 'player'
+              end
+              gate.ui_replay_queue_seen=function() return 0 end
+              gate.ui_replay_queue_index=function(slot,ctl,idx) return idx end
+              gate.ui_replay_queue_run=function() stock_calls[#stock_calls+1]='remove';return 1,'RemoveOrder2=1' end
+              gate.mpp_cmd_note=function(ship) noted[#noted+1]=ship;return 1 end
+              S=new_session({mask=4+128,coop=true,own_slot=%d,notify=function(w) notices[#notices+1]=w end})
+              env.CreateOrder(make_id('100'),'MoveWait',{},false)
+              env.SetOrderParam(make_id('100'),5,1,nil,true)
+              env.CreateOrder(make_id('200'),'Attack',{primarytarget=make_id('100')},false)
+              local ref=gate.ui_replay_ref('100')
+              local function event(k,i) return k..':'..pushed[i][1]..':'..pushed[i][2] end
+              DUE={[344]=table.concat({event(1,1),'2:66:'..ref..'00','1:68:080000'..ref..'010000000000',
+                event(2,2),event(2,3)},';'),[345]=event(1,1)}
+              owner='argon';S.apply(344)
+              owner='player';S.apply(345)
+            ''' % own)
+            self.assertEqual(values(g.results), ['344:0']*4 + ['344:1', '345:1'])
+            self.assertEqual(values(g.noted), ['200', '100'])
+            self.assertEqual(len(values(g.stock_calls)), 2)
+            self.assertIn('Attack', g.stock_calls[1])
+            self.assertIn('MoveWait', g.stock_calls[2])
+            self.assertTrue(values(g.notices))
+            self.assertTrue(all('company' in text for text in values(g.notices)))
+            self.assertIsNone(g.FAILED)
+
     def test_a_told_place_is_a_row_when_it_matters_and_one_line_when_the_ship_is_elsewhere(self):
         lua, g = client()
         lua.execute('''
@@ -410,6 +443,333 @@ class SessionTests(unittest.TestCase):
         lua.execute('S.replaying=true;env.SetOrderParam(1,2,3);env.CreateOrder(make_id("100"));S.replaying=false')
         self.assertEqual(len(values(g.stock_calls)), 2)
 
+    def test_move_and_remove_cannot_edit_the_wrong_order_from_another_pilot(self):
+        # Actual UIREP_H_ADJUST ("Iqqbbk") and REMOVE2 ("Iqbkb") records. The native
+        # queue maps each predicted index before applying the action to the stock list.
+        lua, g = client()
+        lua.execute('''
+          notices={}
+          env.GetComponentData=function(id,key) if key=='owner' then return 'player' end end
+          S=new_session({mask=4+128,coop=true,own_slot=2,notify=function(w) notices[#notices+1]=w end})
+          section=S.section()
+          gate.ui_replay_queue_index=function(slot,ctl,idx,seen)
+           return seen==3 and idx==9 and 2 or idx end
+          gate.ui_replay_queue_run=function(slot,hex)
+           local name=hex:sub(1,2)=='07' and 'AdjustOrder' or 'RemoveOrder2'
+           stock_calls[#stock_calls+1]=slot..':'..name
+           return 1,name..(hex:sub(31,32)=='08' and '=0' or '=1') end
+          function row(id,a,b,seen)
+           return (b and '07' or '08')..string.format('%02x00',seen or 0)..gate.ui_replay_ref(id)..
+            string.format('%02x000000',a)..(b and string.format('%02x0000000100',b) or '0000') end
+          DUE={}
+          function post(slot,source,due,hex)
+           local payload=string.format('01%02x000144%02x',source,#hex/2)..hex
+           local inputs={'',''};inputs[slot]=payload
+           section.apply(source+1,inputs)
+           DUE[due]=slot..':68:'..hex
+          end
+          -- A moves 4 to 2. B's stale delete and stale move destination both point into [2,4].
+          post(1,41,44,row('100',4,2))
+          post(2,42,45,row('100',3))
+          post(2,43,46,row('100',1,4))
+          S.apply(44);S.apply(45);S.apply(46)
+          -- Same edit without staging. Other ships, untouched rows and our own batch still work.
+          DUE[50]='1:68:'..row('100',2,4)..';2:68:'..row('200',2)..';2:68:'..row('100',5)..
+                  ';1:68:'..row('100',3)..';2:68:'..row('100',9,nil,3)
+          S.apply(50)
+          -- A removal also invalidates a later move, except after a new observation.
+          post(1,61,64,row('100',2))
+          post(2,62,65,row('100',3,1))
+          S.apply(64);S.apply(65)
+          post(2,66,69,row('100',3,1));S.apply(69)
+          -- A failed move is not a change.
+          DUE[70]='1:68:'..row('100',8,2)..';2:68:'..row('100',3)
+          S.apply(70)
+        ''')
+        self.assertEqual(values(g.results), ['44:1', '45:0', '46:0', '50:1', '50:1', '50:1', '50:1', '50:0',
+                                             '64:1', '65:0', '69:1', '70:1', '70:1'])
+        self.assertEqual(len(values(g.stock_calls)), 9)
+        refused = [line for line in values(g.logs) if 'op=68 result=refused' in line]
+        self.assertEqual(sum('RemoveOrder2 stale_row' in line for line in refused), 2)
+        self.assertEqual(sum('AdjustOrder stale_row' in line for line in refused), 2)
+        # All four receipts fall inside the established 90-tick notice window.
+        self.assertEqual(len(values(g.notices)), 1)
+        self.assertTrue(all('another pilot' in m for m in values(g.notices)))
+
+    def test_removal_tracks_the_same_selected_row_across_apply_ticks(self):
+        # Stage a real v1 queue section. Start before the 16-bit wire tick wraps, apply after.
+        lua, g = client()
+        lua.execute('''
+          notices={}
+          env.GetComponentData=function(id,key) if key=='owner' then return 'player' end end
+          S=new_session({mask=4+128,coop=true,own_slot=2,notify=function(w) notices[#notices+1]=w end})
+          section=S.section()
+          gate.ui_replay_queue_index=function(slot,ctl,idx) return idx end
+          gate.ui_replay_queue_run=function(slot,hex)
+           stock_calls[#stock_calls+1]=slot..':'..tonumber(hex:sub(31,32),16)
+           return 1,'RemoveOrder2=1' end
+          DUE={}
+          function stage(slot,idx,source,now,due)
+           local hex='080000'..gate.ui_replay_ref('100')..string.format('%02x0000000000',idx)
+           local payload=string.format('01%02x%02x014415',source%256,math.floor(source/256)%256)..hex
+           local inputs={'',''};inputs[slot]=payload
+           section.apply(now,inputs)
+           DUE[due]=slot..':68:'..hex
+          end
+          stage(1,3,65532,65533,65537)
+          stage(2,3,65535,65536,65540)
+          S.apply(65537)
+          -- Even if the next identical request is already staged, the old one was in flight first.
+          stage(2,3,65538,65539,65543)
+          S.apply(65540);S.apply(65543)
+          stage(1,2,65542,65544,65545);S.apply(65545)
+          stage(2,4,65543,65546,65546);S.apply(65546)
+          stage(1,4,65603,65607,65607);S.apply(65607)
+        ''')
+        self.assertEqual(values(g.results), ['65537:1', '65540:0', '65543:1', '65545:1', '65546:0', '65607:1'])
+        self.assertEqual(values(g.stock_calls), ['1:3', '2:3', '1:2', '1:4'])
+        self.assertTrue(any('slot=2 op=68 result=refused what=RemoveOrder2 stale_row' in line for line in values(g.logs)))
+
+    def test_removal_cannot_delete_the_row_shifted_in_by_another_slot(self):
+        for own in (1, 2):
+            lua, g = client()
+            lua.execute('''
+              notices={}
+              S=new_session({mask=4+128,own_slot=%d,notify=function(w) notices[#notices+1]=w end})
+              function removal(id,idx,seen)
+               return '08'..(seen or '0000')..gate.ui_replay_ref(id)..string.format('%%02x00000000',idx)..'00'
+              end
+              gate.ui_replay_queue_index=function(slot,ctl,idx,seen)
+               return slot==2 and seen==259 and idx==5 and 1 or idx end
+              gate.ui_replay_queue_run=function(slot,hex)
+               stock_calls[#stock_calls+1]=slot..':'..tonumber(hex:sub(31,32),16)
+               return 1,hex:sub(31,32)=='09' and 'RemoveOrder2=0' or 'RemoveOrder2=1' end
+              local a,b=removal('100',2),removal('200',2)
+              DUE={[50]='1:68:'..a..';2:68:'..a..';2:68:'..b,[51]='2:68:'..a,
+                   [52]='1:68:'..a..';1:68:'..a..';2:68:'..removal('100',3)..';2:68:'..removal('100',5,'0301'),
+                   [53]='1:68:'..removal('100',9)..';2:68:'..removal('100',9)}
+              S.apply(50);S.apply(51);S.apply(52);S.apply(53)
+            ''' % own)
+            self.assertEqual(values(g.results), ['50:1', '50:0', '50:1', '51:1', '52:1', '52:1', '52:0', '52:1', '53:1', '53:1'])
+            self.assertEqual(values(g.stock_calls), ['1:2', '2:2', '2:2', '1:2', '1:2', '2:5', '1:9', '2:9'])
+            self.assertTrue(any('slot=2 op=68 result=refused what=RemoveOrder2 stale_row' in line for line in values(g.logs)))
+            self.assertEqual(len(values(g.notices)), 1 if own == 2 else 0)
+            if own == 2:
+                self.assertIn('another pilot', g.notices[1])
+
+    def test_waypoint_and_list_edits_do_not_follow_a_removed_or_moved_row(self):
+        lua, g = client()
+        lua.execute('''
+          notices={}
+          env.GetComponentData=function(id,key) if key=='owner' then return 'player' end end
+          env.SetOrderParam=function(id,idx,param,list,value)
+           stock_calls[#stock_calls+1]='set:'..ids[id]..':'..idx..':'..value end
+          env.RemoveOrderListParam=function(id,idx)
+           stock_calls[#stock_calls+1]='list:'..ids[id]..':'..idx end
+          gate.ui_replay_queue_seen=function() return 0 end
+          gate.ui_replay_queue_index=function(slot,ctl,idx) return idx end
+          gate.ui_replay_queue_run=function(slot,hex)
+           return 1,hex:sub(1,2)=='07' and 'AdjustOrder=1' or 'RemoveOrder2=1' end
+          S=new_session({mask=4+128,coop=true,own_slot=2,notify=function(w) notices[#notices+1]=w end})
+          section=S.section()
+          local ship=make_id('100')
+          env.SetOrderParam(ship,2,1,nil,123)
+          env.RemoveOrderListParam(ship,3,1,1)
+          env.SetOrderParam(make_id('200'),2,1,nil,456)
+          env.SetOrderParam(ship,'planneddefault',1,nil,789)
+          env.SetOrderParam(ship,5,1,nil,101)
+          local function packet(slot,i,at)
+           local op,hex=pushed[i][1],pushed[i][2]
+           local payload=string.format('01%02x%02x01%02x%02x',at%256,math.floor(at/256)%256,op,#hex/2)..hex
+           local inputs={'','','','','','','',''};inputs[slot]=payload
+           section.apply(at+1,inputs)
+           return slot..':'..op..':'..hex
+          end
+          local ref=gate.ui_replay_ref('100')
+          local remove='1:68:080000'..ref..'020000000000'
+          local move='1:68:070000'..ref..'04000000020000000100'
+          DUE={[65536]=remove,[65537]=packet(2,1,65533),[65538]=packet(8,2,65534),
+               [65539]=packet(3,3,65535),[65540]=packet(4,4,65536)}
+          S.apply(65536)
+          -- The identical bytes are allowed again when clicked after receiving the edit.
+          DUE[65543]=packet(2,1,65537)
+          for t=65537,65543 do S.apply(t) end
+          DUE[65552]=move..';'..packet(2,1,65548)..';'..packet(3,5,65548)
+          S.apply(65552)
+        ''')
+        self.assertEqual(values(g.stock_calls), ['set:200:2:456', 'set:100:planneddefault:789',
+                                                 'set:100:2:123', 'set:100:5:101'])
+        self.assertEqual(sum('SetOrderParam stale_row' in line for line in values(g.logs)), 2)
+        self.assertEqual(sum('RemoveOrderListParam stale_row' in line for line in values(g.logs)), 1)
+        self.assertEqual(len(values(g.notices)), 1)
+        self.assertIn('another pilot', g.notices[1])
+
+    def test_new_order_parameters_ignore_only_edits_before_their_own_create(self):
+        for real in (3, 4):
+            with self.subTest(real=real):
+                lua, g = client()
+                g.real = real
+                lua.execute('''
+                  env.GetComponentData=function(id,key) if key=='owner' then return 'player' end end
+                  env.SetOrderParam=function(id,idx) stock_calls[#stock_calls+1]=idx end
+                  gate.ui_replay_queue_seen=function() return 0 end
+                  gate.ui_replay_queue_index=function(slot,ctl,idx) return slot==2 and idx==4 and real or idx end
+                  gate.ui_replay_queue_run=function(slot,hex)
+                   if hex:sub(1,2)=='05' then return 1,'CreateOrder3='..real..'/4' end
+                   return 1,'RemoveOrder2=1' end
+                  S=new_session({mask=4+128,coop=true})
+                  env.SetOrderParam(make_id('100'),4,1,nil,123)
+                  local ref=gate.ui_replay_ref('100')
+                  local remove='1:68:080000'..ref..'020000000000'
+                  local create='2:68:050000'..ref..'084d6f76655761697400000004000000'
+                  local set='2:69:'..pushed[1][2]
+                  DUE={[50]=table.concat({remove,create,set,'3:69:'..pushed[1][2],remove,set},';')}
+                  S.apply(50)
+                ''')
+                self.assertEqual(values(g.stock_calls), [real])
+                self.assertEqual(values(g.results), ['50:1', '50:1', '50:1', '50:0', '50:1', '50:0'])
+
+    def test_an_old_click_after_a_successful_clear_cannot_change_the_new_route(self):
+        for op, flags in ((65, ''), (66, '00'), (66, '01'), (66, '02')):
+            with self.subTest(op=op, flags=flags):
+                lua, g = client()
+                g.op, g.flags = op, flags
+                lua.execute('''
+                  local cleared=false
+                  env.GetComponentData=function(id,key) if key=='owner' then return 'player' end end
+                  env.SetOrderParam=function(id,idx) stock_calls[#stock_calls+1]='set' end
+                  C.RemoveAllOrders=function() return cleared end
+                  C.RemoveAllOrders2=C.RemoveAllOrders
+                  gate.ui_replay_queue_seen=function() return 0 end
+                  gate.ui_replay_queue_index=function(slot,ctl,idx) return idx end
+                  gate.ui_replay_queue_run=function(slot,hex)
+                   if hex:sub(1,2)=='05' then return 1,'CreateOrder3=1/1' end
+                   stock_calls[#stock_calls+1]='delete';return 1,'RemoveOrder2=1' end
+                  S=new_session({mask=4+128,coop=true})
+                  env.SetOrderParam(make_id('100'),1,1,nil,123)
+                  local ref=gate.ui_replay_ref('100')
+                  local clear='1:'..op..':'..ref..flags
+                  local remove='2:68:080000'..ref..'010000000000'
+                  local create='1:68:050000'..ref..'084d6f76655761697400000001000000'
+                  local set=':69:'..pushed[1][2]
+                  DUE={[40]=clear..';2'..set,[50]=table.concat({clear,create,'1'..set,'2'..set,remove},';')}
+                  S.apply(40)
+                  cleared=true
+                  S.apply(50)
+                ''')
+                self.assertEqual(values(g.stock_calls), ['set', 'set'])
+                self.assertEqual(values(g.results)[-5:], ['50:1','50:1','50:1','50:0','50:0'])
+
+    def test_a_filtered_clear_preserves_the_unaffected_prefix_and_an_empty_clear(self):
+        lua, g = client()
+        lua.execute('''
+          local rows={10000000000000000001ULL,10000000000000000002ULL,10000000000000000003ULL}
+          C.GetNumOrders=function() return #rows end
+          C.GetOrderID=function(_,i) return rows[i] end
+          C.RemoveAllOrders2=function(_,trade,priority)
+           if trade then table.remove(rows,2) end
+           return true end
+          env.GetComponentData=function(id,key) if key=='owner' then return 'player' end end
+          env.SetOrderParam=function(id,idx) stock_calls[#stock_calls+1]=idx end
+          gate.ui_replay_queue_seen=function() return 0 end
+          gate.ui_replay_queue_index=function(slot,ctl,idx) return idx end
+          S=new_session({mask=4+128,coop=true})
+          for idx=1,2 do env.SetOrderParam(make_id('100'),idx,1,nil,123) end
+          local clear='1:66:'..gate.ui_replay_ref('100')
+          local params=';2:69:'..pushed[1][2]..';3:69:'..pushed[2][2]
+          DUE={[40]=clear..'01'..params,[50]=clear..'02'..params}
+          S.apply(40)
+          S.apply(50)
+        ''')
+        self.assertEqual(values(g.stock_calls), [1, 1, 2])
+
+    def test_busy_parameter_is_refused_only_on_the_resolved_order_and_the_second_edit_can_land(self):
+        for seat in (1, 2):
+            lua, g = client(SEAT=seat)
+            lua.execute('''
+              ffi.cdef[[typedef struct { size_t queueidx; const char *state; } Order3;]]
+              local critical,ready='critical','ready'
+              local allowed=false
+              local say,notice={},{}
+              env.GetComponentData=function(id,key) if key=='owner' then return 'player' end end
+              C.GetNumOrders=function(h) assert(tostring(h)=='100ULL');return 2 end
+              C.GetOrders3=function(list,size,h)
+               assert(size==2 and tostring(h)=='100ULL')
+               list[0].state=critical
+               list[1].state=allowed and ready or critical
+               return 2
+              end
+              env.GetOrderParams=function(h,row)
+               assert(ids[h]=='100' and row==2)
+               return {[5]={editable=allowed,value=20}}
+              end
+              env.SetOrderParam=function(h,row,key,_,value)
+               stock_calls[#stock_calls+1]=row..'/'..key..'/'..value
+               return true
+              end
+              gate.ui_replay_queue_seen=function() return 0 end
+              gate.ui_replay_queue_index=function(slot,ctl,idx) return idx+1 end
+              S=X4LAN_UI_REPLAY_CORE.session{gate=gate,C=C,env=env,log=log,mask=4+128,
+                coop=true,own_slot=SEAT,slot_ships=function() return SLOT_SHIPS end,
+                notify=function(w) notice[#notice+1]=w end,
+                say=function(kind,w) say[#say+1]=kind..'/'..w end}
+              -- A local preview must never decide whether the world accepts the edit.
+              local ship=make_id('100')
+              env.SetOrderParam(ship,1,5,nil,50)
+              env.SetOrderParam(ship,1,5,nil,50)
+              DUE={[655]='2:69:'..pushed[1][2],[1295]='2:69:'..pushed[2][2]}
+              env.GetOrderParams=function() return {[5]={editable=true,value=50}} end
+              S.apply(655)
+              early=#stock_calls
+              allowed=true
+              S.apply(1295)
+              said,notices=say,notice
+            ''')
+            self.assertEqual(g.early, 0)
+            self.assertEqual(values(g.stock_calls), ['2/5/50'])
+            self.assertEqual(values(g.results), ['655:0', '1295:1'])
+            self.assertTrue(any('result=refused what=SetOrderParam locked_parameter' in l for l in values(g.logs)))
+            self.assertTrue(any('result=applied what=SetOrderParam@2' in l for l in values(g.logs)))
+            words = 'This order is busy. Wait until it can be edited, then try again.'
+            self.assertEqual(values(g.said), ['order_refused/'+words] if seat == 2 else [])
+            self.assertEqual(values(g.notices), [words] if seat == 2 else [])
+            self.assertIsNone(g.FAILED)
+
+    def test_order_edit_honours_explicit_native_rejection_and_preserves_ordinary_api_shapes(self):
+        lua, g = client()
+        lua.execute('''
+          ffi.cdef[[typedef struct { size_t queueidx; const char *state; } Order3;]]
+          local state='setup'
+          env.GetComponentData=function(id,key) if key=='owner' then return 'player' end end
+          C.GetNumOrders=function() return 1 end
+          C.GetOrders3=function(list) list[0].state=state;return 1 end
+          env.GetOrderParams=function(h,row)
+           if row=='planneddefault' then error('not a queue row') end
+           return {[5]={editable=false},[6]={editable=true}}
+          end
+          env.SetOrderParam=function(h,row,key,_,value)
+           stock_calls[#stock_calls+1]=row..'/'..key
+           if value==20 then return false end
+          end
+          gate.ui_replay_queue_seen=function() return 0 end
+          gate.ui_replay_queue_index=function(slot,ctl,idx) return idx end
+          S=new_session({mask=4+128,coop=true,own_slot=1})
+          local ship=make_id('100')
+          env.SetOrderParam(ship,1,5,nil,10)
+          env.SetOrderParam(ship,1,6,nil,20)
+          env.SetOrderParam(ship,1,6,nil,30)
+          env.SetOrderParam(ship,'planneddefault',5,nil,40)
+          DUE={}
+          for i=1,4 do DUE[i]='2:69:'..pushed[i][2] end
+          S.apply(1)
+          state='critical'
+          for i=2,4 do S.apply(i) end
+        ''')
+        self.assertEqual(values(g.stock_calls), ['1/5', '1/6', '1/6', 'planneddefault/5'])
+        self.assertEqual(values(g.results), ['1:1', '2:0', '3:1', '4:1'])
+        self.assertTrue(any('result=refused what=SetOrderParam rejected' in l for l in values(g.logs)))
+        self.assertIsNone(g.FAILED)
+
     def test_the_queue_family_captures_parameters_and_maps_their_index_at_apply(self):
         lua, g = client()
         lua.execute('''
@@ -493,6 +853,20 @@ class SessionTests(unittest.TestCase):
                                           'Select fewer at a time and try again.'])
         self.assertEqual(g.S.length_refused.orders, 1)
         self.assertTrue(any('what=SetOrderParam why=too_long' in l for l in values(g.logs)))
+
+    def test_refusal_chat_never_uses_an_object_or_a_reason_as_the_timer_key(self):
+        lua, g = client()
+        lua.execute("""
+          said={}
+          S=X4LAN_UI_REPLAY_CORE.session{gate=gate,C=C,env=env,log=log,mask=7,slot_ships=function() return {} end,
+            say=function(kind,text) said[#said+1]=kind end}
+          S.say('unknown','crew_refused_123')
+          S.say('unknown','sale_refused:123')
+          S.say('unknown',123)
+          S.say('unknown')
+          S.say('known','crew_refused')
+        """)
+        self.assertEqual(values(g.said), ['order_refused']*4 + ['crew_refused'])
 
     def test_every_native_refusal_for_length_tells_its_player_once_and_counts_per_family(self):
         lua, g = client()

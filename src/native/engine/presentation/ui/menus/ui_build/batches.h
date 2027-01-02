@@ -64,6 +64,83 @@ static int uibuild_lane_out(const unsigned char *stream, unsigned n) {
     ++uibuild_seq;
     return 1;
 }
+/* Called only on locally written or fully validated records. A shared
+ * workbench confirmation starts a fresh batch. The first string must
+ * therefore be a literal. Do not intern it twice when inspecting the order. */
+typedef struct {
+    uint64_t component;
+    int weapon, shield;
+    const unsigned char *ware, *payment;
+    unsigned ware_length, payment_length, last;
+} uibuild_workbench;
+static unsigned uibuild_record_length(const unsigned char *h) {
+    unsigned n = 0;
+    for (unsigned i = 0; i + 3 < uibuild_record_head(); ++i) {
+        n |= (unsigned)h[3 + i] << (8 * i);
+    }
+    return n;
+}
+static int uibuild_workbench_order(const unsigned char *first, unsigned records, uibuild_workbench *order) {
+    const unsigned head = uibuild_record_head(), ref = 1 + UIREP_REF;
+    /* The codec's first byte is the argument count. Existing installations
+     * use six or eight. Never treat a partial installation as a removal. */
+    const unsigned length = uibuild_record_length(first);
+    const int removal = length && first[head] == 9;
+    if (removal ? records != 2 : records < 3) {
+        return 0;
+    }
+    const unsigned char *remove = first + head + length;
+    if (remove[0] != 'N' || remove[2]) {
+        return 0;
+    }
+    const char *name = uibuild_claims[remove[1]].name;
+    const int weapon = !strcmp(name, "DismantleWeaponMod");
+    const int shield = !strcmp(name, "DismantleShieldMod");
+    const unsigned targets = shield ? 2 * ref : ref;
+    const unsigned nremove = uibuild_record_length(remove);
+    if (nremove != targets + (shield ? 2 : 0) || remove[head] != UIBUILD_REF_ID) {
+        return 0;
+    }
+    /* The main shield is addressed by the hull twice and the empty group.
+     * The removal writes the first literal. An install reuses string #0. */
+    if (shield && (memcmp(remove + head, remove + head + ref, ref) ||
+                   remove[head + targets] != UIBUILD_STR_NEW || remove[head + targets + 1])) {
+        return 0;
+    }
+    *order = (uibuild_workbench){.weapon = weapon, .shield = shield, .ware = (const unsigned char *)""};
+    if (removal) {
+        order->last = 1;
+        return weapon || shield;
+    }
+    if (!weapon && !shield && strcmp(name, "DismantleShipMod")) {
+        return 0;
+    }
+    const unsigned char *install = remove + head + nremove;
+    order->last = 2;
+    if (install[0] == 'L' && install[1] == 1) {
+        const unsigned n = uibuild_record_length(install);
+        if (records < 4 || !n || n > UIBUILD_BATCH_MAX) {
+            return 0;
+        }
+        order->payment = install + head;
+        order->payment_length = n;
+        order->last = 3;
+        install += head + n;
+    }
+    const char *call = shield ? "InstallShieldMod" : weapon ? "InstallWeaponMod" : "InstallShipMod";
+    const unsigned prefix = targets + (shield ? 1 : 0);
+    if (install[0] != 'N' || install[2] || strcmp(uibuild_claims[install[1]].name, call) ||
+        uibuild_record_length(install) <= prefix + 2 || memcmp(remove + head, install + head, targets) ||
+        (shield && install[head + targets] != 0)) {
+        return 0;
+    }
+    const unsigned char *literal = install + head + prefix;
+    order->ware = literal + 2;
+    order->ware_length = literal[1];
+    return literal[0] == UIBUILD_STR_NEW && uibuild_record_length(install) == prefix + 2 + literal[1] &&
+           !memchr(order->ware, 0, order->ware_length);
+}
+
 static int uibuild_drop_open(const char *what, const char *why) {
     uibuild_note(what, why);
     InterlockedIncrement64(&uibuild_dropped);
@@ -76,6 +153,11 @@ static int uibuild_flush(const char *reason) {
     (void)reason;
     if (!uibuild_open_records || uibuild_flushing) {
         return 0;
+    }
+    uibuild_workbench order;
+    if (uibuild_open[0] == 'L' && uibuild_open[1] == 5 &&
+        !uibuild_workbench_order(uibuild_open, uibuild_open_records, &order)) {
+        return uibuild_drop_open("InstallShipMod", "incomplete_mod");
     }
     if (uibuild_stream.sale_records &&
         (!uibuild_stream.sale_ids[0] || uibuild_open_records != uibuild_stream.sale_records)) {

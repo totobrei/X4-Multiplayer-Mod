@@ -122,11 +122,37 @@ pub fn encode(claim: &Claim, frame: Address, w: &mut Writer) -> bool {
                     } else {
                         core::ptr::null()
                     };
-                    let mark = c_api::task_mark(a, player_as);
-                    u8(w, if mark != 0 { list | super::x4_needs::TASK_MARKED } else { list });
+                    let shared = STATE.factions.get() == 0;
+                    let mark =
+                        if shared { c_api::task_shared_mark(a) } else { c_api::task_mark(a, player_as) };
+                    let marked = if mark != 0 { super::x4_needs::TASK_MARKED } else { 0 };
+                    let observed = if shared {
+                        super::x4_needs::TASK_OBSERVED | super::x4_needs::TASK_RANKED
+                    } else {
+                        0
+                    };
+                    let (index, other) = if shared {
+                        let Some(packed) = super::tasks_find::rank(container, list, a, mark, |id| {
+                            c_api::task_shared_mark(id)
+                        }) else {
+                            w.why = CText::of(c"task");
+                            return false;
+                        };
+                        packed
+                    } else {
+                        (index, 0)
+                    };
+                    u8(w, list | marked | observed);
                     u32(w, index);
                     if mark != 0 {
                         u32(w, mark);
+                    }
+                    if shared {
+                        // A batch already applied this step is visible. A new joiner may not have
+                        // seen a build batch yet, but it has loaded the previous admitted step.
+                        let last = STATE.frame_tick.get();
+                        u64(w, if last == 0 { x4::gate::tick().saturating_sub(1) } else { last });
+                        u16(w, other);
                     }
                 } else {
                     w.why = CText::of(c"task");

@@ -30,6 +30,74 @@ static uibuild_sale_set *uibuild_sales(void) {
     return &frame;
 }
 
+/* A docked mixed order has a repair signal between its debit and AddBuildTask6.
+ * The following payment annotation identifies the one paid task. A separate
+ * free task can be next in the very same batch, without such an annotation. */
+static unsigned uibuild_repair_task[PILOT_SLOTS];
+/* The first row binds exactly one chassis order. Its local IDs and byte
+ * views are used by Lua immediately, never serialized into the batch. */
+static uibuild_workbench uibuild_workbenches[PILOT_SLOTS];
+static const unsigned char *uibuild_task_payment(const unsigned char *h, unsigned record) {
+    const unsigned head = uibuild_record_head();
+    if (h[0] == 'N' && !strcmp(uibuild_claims[h[1]].name, "SetBuildTaskTransferredMoney") &&
+        h[head] == UIBUILD_REF_RESULT && h[head + 1] == record) {
+        return h + head + 2;
+    }
+    return NULL;
+}
+static int uibuild_unpaid_repair(uibuild_rx *x, unsigned slot, unsigned record) {
+    if (record < 2 || uibuild_repair_task[slot - 1] != record || record + 1 >= x->records ||
+        (x->ran[record - 2] == 1 && x->ran[record - 1] == 1)) {
+        return 0;
+    }
+    return uibuild_task_payment(x->buf + x->at, record) != NULL;
+}
+/* The already checked record after the repair signal. Resolve only the yard
+ * and hull, and read the amount bound to this task. Leave the cursor and the
+ * loadout's strings alone. Zero IDs cannot authorize a mixed payment. */
+static int uibuild_repair_quote(uibuild_rx *x, const unsigned char *h, uint64_t quote[3], const char **why) {
+    const unsigned task = x->record + 2;
+    if (task + 1 >= x->records || h[0] != 'N' || strcmp(uibuild_claims[h[1]].name, "AddBuildTask6")) {
+        return 0;
+    }
+    const unsigned head = uibuild_record_head();
+    unsigned n = 0;
+    for (unsigned i = 0; i + 3 < head; ++i) {
+        n |= (unsigned)h[3 + i] << (8 * i);
+    }
+    const unsigned char *amount = uibuild_task_payment(h + head + n, task);
+    if (!amount) {
+        return 0;
+    }
+    uibuild_reader r = {h + head, n, 0, NULL, x, 1};
+    int gone = 0;
+    if (uibuild_gcomponent(&r, task, &quote[0], &gone) < 0 ||
+        uibuild_gcomponent(&r, task, &quote[1], &gone) < 0 || r.why) {
+        *why = r.why ? "ui_build_record" : "ui_ref_mismatch";
+        return -1;
+    }
+    if (gone) {
+        quote[0] = quote[1] = 0;
+    }
+    memcpy(&quote[2], amount, 8);
+    return 1;
+}
+
+/* An owned wharf, a no-cost upgrade and an Equip following a repair signal
+ * need not carry an adjacent debit. Check the existing hull at the call too.
+ * The sale list contains only calls actually issued on this tick. */
+static const char *uibuild_refit_refusal(uint64_t tick, uint64_t ship) {
+    if (uibuild_sales()->tick == tick) {
+        for (unsigned i = 0; i < uibuild_sales()->count; ++i) {
+            if (uibuild_sales()->ships[i] == ship) {
+                return "already_sold";
+            }
+        }
+    }
+    void *object = uirep_component(ship), *own = *uitrade_player_faction();
+    return object && own && uitrade_owner(object) == own ? NULL : "owner";
+}
+
 /* Append to the scratch part of the list. Only a paid selection may advance the committed count. */
 static const char *uibuild_sale_ship(unsigned slot, const uibuild_claim *c, uint64_t *args, int gone,
                                      unsigned *count) {
@@ -62,8 +130,9 @@ static const char *uibuild_sale_ship(unsigned slot, const uibuild_claim *c, uint
 }
 
 /* The whole batch has already passed the batch check. Only the two component arguments of
- * a contiguous sale are read here. No other claim is decoded ahead of time. */
-static int uibuild_sale_check(uibuild_rx *x, unsigned slot, uint64_t tick, char *what, size_t capacity,
+ * a contiguous sale are read here. No other claim is decoded ahead of time. Leave the status row to
+ * uibuild_step_reviewed: the standalone status dump has no selection or slot. */
+static int uibuild_sale_check(uibuild_rx *x, unsigned slot, uint64_t tick, const char **declined,
                               const char **why) {
     const unsigned head = uibuild_record_head();
     unsigned at = x->at, next = x->record + 1;
@@ -88,7 +157,7 @@ static int uibuild_sale_check(uibuild_rx *x, unsigned slot, uint64_t tick, char 
         uint64_t args[UIBUILD_ARGS] = {0};
         uint32_t bits = 0;
         int gone = 0;
-        if (uibuild_decode(c, &r, next, args, &bits, &gone) < 0) {
+        if (uibuild_decode(c, &r, next, args, &bits, &gone, NULL) < 0) {
             x->state = UIBUILD_RX_IDLE;
             *why = r.why ? "ui_build_record" : "ui_ref_mismatch";
             return -1;
@@ -116,9 +185,88 @@ static int uibuild_sale_check(uibuild_rx *x, unsigned slot, uint64_t tick, char 
         uibuild_fold(x, 0, 2);
         InterlockedIncrement64(&uibuild_records_skipped);
     }
-    status_row row = status_begin(what, capacity);
-    status_word(&row, "SellPlayerShip");
-    status_text(&row, "skipped", reason);
+    *declined = reason;
+    return 1;
+}
+
+static int uibuild_sale_targets(const uibuild_rx *x, unsigned slot, uint64_t *ships, unsigned *count) {
+    const unsigned end = uibuild_sales()->end[slot - 1];
+    if (end <= x->record + 1 || end > x->records) {
+        return 0;
+    }
+    const unsigned n = end - x->record - 1;
+    if (n > UIBUILD_RECORDS_CAP || uibuild_sales()->count > PILOT_SLOTS * UIBUILD_RECORDS_CAP - n) {
+        return 0;
+    }
+    memcpy(ships, uibuild_sales()->ships + uibuild_sales()->count, n * sizeof(*ships));
+    *count = n;
+    return 1;
+}
+
+/* The validated records immediately after a wharf payment. Read only the
+ * station and optional existing ship, without consuming any records, strings
+ * or loadout arrays. A null ship is a new hull. A lost target must never be
+ * mistaken for a new hull and charged, so report it as an invalid ID (0). */
+static int uibuild_refit_targets(uibuild_rx *x, uint64_t *ships, unsigned *count, const char **why) {
+    const unsigned head = uibuild_record_head();
+    unsigned at = x->at;
+    *count = 0;
+    for (unsigned next = x->record + 1; next < x->records; ++next) {
+        const unsigned char *h = x->buf + at;
+        if (h[0] != 'N') {
+            break;
+        }
+        const char *name = uibuild_claims[h[1]].name;
+        unsigned n = 0;
+        for (unsigned i = 0; i + 3 < head; ++i) {
+            n |= (unsigned)h[3 + i] << (8 * i);
+        }
+        if (!strcmp(name, "AddBuildTask6")) {
+            uibuild_reader r = {h + head, n, 0, NULL, x, 1};
+            uint64_t station = 0, ship = 0;
+            int gone = 0;
+            if (uibuild_gcomponent(&r, next, &station, &gone) < 0 ||
+                uibuild_gcomponent(&r, next, &ship, &gone) < 0 || r.why) {
+                *why = r.why ? "ui_build_record" : "ui_ref_mismatch";
+                return 0;
+            }
+            if (gone || !station || ship) {
+                ships[(*count)++] = gone || !station ? 0 : ship;
+            }
+        } else if (strcmp(name, "SetBuildTaskTransferredMoney")) {
+            break;
+        }
+        at += head + n;
+    }
+    return 1;
+}
+
+/* A plot purchase is TransferPlayerMoneyTo followed immediately by the BCC
+ * PayBuildPlotSize. Resolve the local station before spending any money.
+ * The six floats travel inside this client only, in size and offset order. */
+static int uibuild_licence_target(uibuild_rx *x, unsigned char target[32], const char **why) {
+    const unsigned char *h = x->buf + x->at;
+    const unsigned head = uibuild_record_head();
+    unsigned n = 0;
+    for (unsigned i = 0; i + 3 < head; ++i) {
+        n |= (unsigned)h[3 + i] << (8 * i);
+    }
+    uibuild_reader r = {h + head, n, 0, NULL, x, 1};
+    uint64_t station = 0;
+    int gone = 0;
+    if (uibuild_gcomponent(&r, x->record + 1, &station, &gone) < 0 || r.why) {
+        *why = r.why ? "ui_build_record" : "ui_ref_mismatch";
+        return 0;
+    }
+    if (gone) {
+        station = 0;
+    }
+    memcpy(target, &station, 8);
+    uibuild_gbytes(&r, target + 8, 24);
+    if (r.why || r.at != n) {
+        *why = "ui_build_record";
+        return 0;
+    }
     return 1;
 }
 
@@ -138,8 +286,9 @@ static void uibuild_done(uint64_t tick, uibuild_rx *x) {
  * for the Lua core (*lua, *payload, *length, *scope: run it in the slot's faction scope, then
  * uibuild_lua_done). 0: the batch is done. -1: stop (why). */
 static void mpp_cmd_note(unsigned slot, uint64_t runtime);
-static int uibuild_step(unsigned slot, uint64_t tick, char *what, size_t capacity, unsigned *lua,
-                        const unsigned char **payload, unsigned *length, const char **why, int *scope) {
+static int uibuild_step_reviewed(unsigned slot, uint64_t tick, char *what, size_t capacity, unsigned *lua,
+                                 const unsigned char **payload, unsigned *length, const char **why,
+                                 int *scope, int review, uint64_t *crew) {
     uibuild_rx *x = slot >= 1 && slot <= PILOT_SLOTS ? &uibuild_rx_slot[slot - 1] : NULL;
     if (scope) {
         *scope = 0;
@@ -158,20 +307,88 @@ static int uibuild_step(unsigned slot, uint64_t tick, char *what, size_t capacit
     }
     unsigned char *h = x->buf + x->at;
     const unsigned head = uibuild_record_head();
-    unsigned kind = h[0], id = h[1], flags = h[2], n = 0, record = x->record;
-    for (unsigned i = 0; i + 3 < head; i++) {
-        n |= (unsigned)h[3 + i] << (8 * i);
-    }
+    unsigned kind = h[0], id = h[1], flags = h[2], n = uibuild_record_length(h), record = x->record;
     const unsigned char *data = h + head;
     x->at += head + n;
+    /* Build storage takes an accepted task on its next simulation turn. Until then two
+     * confirmations of the same station can both match the old planned sequence.
+     * The frame thread finishes each batch before opening the next one. */
+    static uint64_t accepted_plans[PILOT_SLOTS * UIBUILD_RECORDS_CAP];
+    static unsigned accepted_count;
+    if (!record && uibuild_frame_tick != tick) {
+        accepted_count = 0;
+    }
     if (!record || kind == 'L') {
         uibuild_sales()->end[slot - 1] = 0;
     }
+    /* A wharf debits one shopping-list entry before its AddBuildTask6 calls.
+     * Several hulls may share the debit. An owned wharf can build without it.
+     * Keep the link only for contiguous tasks and their payment annotations. */
+    uibuild_workbench *order = &uibuild_workbenches[slot - 1];
+    if (!record) {
+        uibuild_repair_task[slot - 1] = 0;
+        order->last = 0;
+    }
+    const int blocked = record && record <= order->last && x->ran[record - 1] != 1;
+    /* A licence link ends at the plot call, even if its station is gone.
+     * Do not carry its declined debit into an independent ship order. */
+    const int unpaid_plot = !uibuild_factions && record && x->purchase == record && kind == 'N' &&
+                            !strcmp(uibuild_claims[id].name, "PayBuildPlotSize") && x->ran[record - 1] != 1;
+    if (!record || kind != 'N' ||
+        (strcmp(uibuild_claims[id].name, "AddBuildTask6") &&
+         strcmp(uibuild_claims[id].name, "SetBuildTaskTransferredMoney"))) {
+        x->purchase = 0;
+    }
     if (kind == 'L') {
+        if (id == 5) {
+            if (!uibuild_workbench_order(h, x->records, order)) {
+                x->state = UIBUILD_RX_IDLE;
+                *why = "ui_build_record";
+                return -1;
+            }
+            uibuild_reader r = {x->buf + x->at + head, 1 + UIREP_REF, 0, NULL, x, 1};
+            int gone = 0;
+            if (uibuild_gcomponent(&r, 1, &order->component, &gone) < 0 || r.why) {
+                x->state = UIBUILD_RX_IDLE;
+                *why = r.why ? "ui_build_record" : "ui_ref_mismatch";
+                return -1;
+            }
+        }
+        if (blocked) {
+            x->ran[x->record++] = 2;
+            uibuild_fold(x, 0, 2);
+            InterlockedIncrement64(&uibuild_records_skipped);
+            status_row row = status_begin(what, capacity);
+            status_word(&row, "TransferPlayerMoneyTo");
+            status_text(&row, "skipped", "depends");
+            return 1;
+        }
+        if (id == 1 && record + 3 < x->records && x->buf[x->at] == 'L' && x->buf[x->at + 1] == 4) {
+            uibuild_repair_task[slot - 1] = record + 2;
+        }
+        if (id == 1 && record + 1 < x->records && x->buf[x->at] == 'N') {
+            const char *next = uibuild_claims[x->buf[x->at + 1]].name;
+            const int licence = !uibuild_factions && !strcmp(next, "PayBuildPlotSize");
+            if (licence || !strcmp(next, "AddBuildTask6")) {
+                x->purchase = record + 1;
+                status_row row = status_begin(what, capacity);
+                status_word(&row, licence ? "licence" : "purchase");
+            }
+        }
         if (id == 2) { /* TransferMoneyToPlayer */
-            int sale = uibuild_sale_check(x, slot, tick, what, capacity, why);
+            const char *declined = NULL;
+            int sale = uibuild_sale_check(x, slot, tick, &declined, why);
+            if (sale > 0) {
+                status_row row = status_begin(what, capacity);
+                status_word(&row, "SellPlayerShip");
+                status_text(&row, "skipped", declined);
+            }
             if (sale) {
                 return sale;
+            }
+            if (uibuild_sales()->end[slot - 1]) {
+                status_row row = status_begin(what, capacity);
+                status_word(&row, "sale");
             }
         }
         *lua = id;
@@ -289,7 +506,8 @@ static int uibuild_step(unsigned slot, uint64_t tick, char *what, size_t capacit
     int gone = 0;
     uibuild_arena_used = 0;
     uibuild_reader r = {data, n, 0, NULL, x, 1};
-    int decoded = uibuild_decode(c, &r, record, a, &bits, &gone);
+    unsigned cancel_list = UIBUILD_TASK_LISTS;
+    int decoded = uibuild_decode(c, &r, record, a, &bits, &gone, &cancel_list);
     if (decoded < 0) {
         x->state = UIBUILD_RX_IDLE;
         *why = r.why ? "ui_build_record" : "ui_ref_mismatch";
@@ -303,7 +521,9 @@ static int uibuild_step(unsigned slot, uint64_t tick, char *what, size_t capacit
     const uint64_t inv_arg =
             (c->slots == UIBUILD_SLOTS_INVENTORY_ARG || c->slots == UIBUILD_SLOTS_TASK6_PAINT) ? a[c->arg]
                                                                                                : 0;
-    if (uibuild_slot_refusal(c, slot, inv_arg, &skip)) {
+    if (blocked) {
+        skip = record == 1 ? "mod_changed" : "depends";
+    } else if (uibuild_slot_refusal(c, slot, inv_arg, &skip)) {
     } else if (gone == 1) {
         skip = "gone";
     } else if (gone == 2) {
@@ -311,8 +531,45 @@ static int uibuild_step(unsigned slot, uint64_t tick, char *what, size_t capacit
     } else if (uibuild_other_ship(c, a, slot)) {
         skip = "other_slot_ship";
     } else if ((skip = uibuild_unit_refused(c, a[0], slot)) != NULL) {
+    } else if (!uibuild_factions && !strcmp(c->name, "ClaimShip") && review != 1) {
+        /* Starting a claim launches a marine, but the ship stays claimable
+         * until the pod arrives. Ask the shared company's local ledger with
+         * the resolved source and target before consuming the record. */
+        if (!review && crew) {
+            memcpy(crew, a, 2 * sizeof(*crew));
+            x->at -= head + n;
+            return 4;
+        }
+        skip = review == -1 ? "claim_pending" : review == -2 ? "claim_changed" : "claim_unknown";
+    } else if (!uibuild_factions && !strcmp(c->name, "AssignHiredActor") && a[2] &&
+               !strcmp((const char *)(uintptr_t)a[2], "aipilot") && review != 1) {
+        /* Two ships can offer the same person a post before the first transfer appears in X4.
+         * Return only the decoded IDs. The caller reviews this same record before consuming it. */
+        if (!review && crew) {
+            memcpy(crew, (const void *)(uintptr_t)a[0], sizeof(uibuild_actor));
+            crew[3] = a[1];
+            x->at -= head + n;
+            return 5;
+        }
+        skip = review == -1 ? "person_changed" : review == -2 ? "post_changed" : "post_unknown";
+    } else if (!strcmp(c->name, "PerformCrewExchange2") && (a[4] || a[6]) && !a[7] && !a[8] && !a[9] &&
+               review != 1) {
+        /* The two crew lists can change while a click is in flight. X4 can
+         * return an empty reason even if it silently ignores a stale order.
+         * Hand the local Lua caller the resolved IDs and both seed lists. No
+         * record consumed, no other ship's bytes and no pointers sent to Lua.
+         * Captain changes use different capacity rules and stay with X4. */
+        if (!review && crew) {
+            memcpy(crew, a + 1, 6 * sizeof(*crew));
+            x->at -= head + n;
+            return 3;
+        }
+        skip = review == -1 ? "crew_changed" : review == -2 ? "crew_full" : "crew_unknown";
+    } else if (unpaid_plot ||
+               (x->purchase && x->ran[x->purchase - 1] != 1 && !strcmp(c->name, "AddBuildTask6"))) {
+        skip = "unpaid";
     } else if (!strcmp(c->name, "SellPlayerShip") &&
-               (record >= uibuild_sales()->end[slot - 1] || x->ran[record - 1] != 1)) {
+               (!record || record >= uibuild_sales()->end[slot - 1] || x->ran[record - 1] != 1)) {
         skip = "unpaid";
     } else if ((flags & UIBUILD_FLAG_AFTER) &&
                (!record || x->ran[record - 1] != 1 || !x->results[record - 1])) {
@@ -324,6 +581,23 @@ static int uibuild_step(unsigned slot, uint64_t tick, char *what, size_t capacit
                    *given = (const char *)(uintptr_t)a[1];
         if (!want[0] || !given || strcmp(given, want)) {
             skip = "faction";
+        }
+    }
+    if (!skip && !uibuild_factions && a[1] && !strcmp(c->name, "AddBuildTask6")) {
+        skip = uibuild_refit_refusal(tick, a[1]);
+        if (!skip && uibuild_unpaid_repair(x, slot, record)) {
+            skip = "unpaid";
+        }
+    }
+    if (plan && !skip && !uibuild_factions) {
+        for (unsigned i = 0; i < accepted_count; i++) {
+            if (accepted_plans[i] == a[0]) {
+                skip = "plan_pending";
+                break;
+            }
+        }
+        if (!skip && accepted_count == PILOT_SLOTS * UIBUILD_RECORDS_CAP) {
+            skip = "plan_limit";
         }
     }
     /* Factions mode, slots 2+: the call runs with X4's player faction = the slot's (the trade family's
@@ -399,6 +673,9 @@ static int uibuild_step(unsigned slot, uint64_t tick, char *what, size_t capacit
             paint_swapped = 1;
         }
     }
+    static uibuild_task_before before; /* frame thread only, keep large queues off the stack */
+    const int remember = cancel_list < UIBUILD_TASK_LISTS &&
+                         uibuild_task_snapshot(&before, a[0], uirep_component(a[0]), cancel_list, tick);
     const uint64_t expected = plan || reached ? 0 : mpp_expect_push(slot, c->name);
     __try {
         if (reached) {
@@ -451,6 +728,9 @@ static int uibuild_step(unsigned slot, uint64_t tick, char *what, size_t capacit
         return 1;
     }
     if (plan) {
+        if (result && !uibuild_factions) {
+            accepted_plans[accepted_count++] = a[0];
+        }
         x->results[record] = result;
         x->ran[record] = 1;
         uibuild_fold(x, result, 1);
@@ -488,6 +768,11 @@ static int uibuild_step(unsigned slot, uint64_t tick, char *what, size_t capacit
             value = 1;
             break;
     }
+    if (cancel_list < UIBUILD_TASK_LISTS && value) {
+        uibuild_task_cancelled(remember ? &before : NULL, a[0], a[1]);
+    } else if (!uibuild_factions && value && !strcmp(c->name, "AddBuildTask6")) {
+        uibuild_task_added(a[0], tick, value);
+    }
     x->results[record] = value;
     x->ran[record] = 1;
     /* The money call needs this client's task ID. The receipt records only whether it was created. */
@@ -520,4 +805,12 @@ static int uibuild_step(unsigned slot, uint64_t tick, char *what, size_t capacit
         status_append_u64(&row, value);
     }
     return 1;
+}
+
+/* Original entry for the native harness. The Lua entry always requests the
+ * review before it commits a regular crew exchange. */
+static inline int uibuild_step(unsigned slot, uint64_t tick, char *what, size_t capacity, unsigned *lua,
+                               const unsigned char **payload, unsigned *length, const char **why,
+                               int *scope) {
+    return uibuild_step_reviewed(slot, tick, what, capacity, lua, payload, length, why, scope, 1, NULL);
 }

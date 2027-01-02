@@ -284,6 +284,10 @@ pub fn add_lua(id: u32, payload: Address, length: u32, scoped: bool, why: &mut C
         *why = CText::of(c"family");
         return false;
     }
+    if id == 5 && (STATE.factions.get() != 0 || scoped || length == 0 || STATE.open_records.get() != 0) {
+        *why = CText::of(c"workbench");
+        return false;
+    }
     if STATE.factions.get() != 0
         && c_api::capture_slot() >= 2
         && id != 3

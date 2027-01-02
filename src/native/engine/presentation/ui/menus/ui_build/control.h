@@ -101,6 +101,10 @@ static void uibuild_reset_batches(void) {
     memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
     uibuild_ring_head = uibuild_ring_tail = 0;
     uibuild_frame_tick = 0;
+    uibuild_task_changes.first = uibuild_task_changes.count = 0;
+    uibuild_task_changes.retired = 0;
+    uibuild_task_additions.next = uibuild_task_additions.count = 0;
+    uibuild_task_additions.retired = 0;
     uibuild_sales()->count = 0;
     uibuild_frame_batches = 0;
     uibuild_frame_hash = 0;

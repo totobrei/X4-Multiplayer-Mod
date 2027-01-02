@@ -112,10 +112,9 @@ fn main() {
             }
         }
     }
-    // mem_count's counting wrappers are plain VirtualAlloc / VirtualFree in a test: lib.rs defines them on Windows
-    // (a RunTable a test allocates, world_hash's gone_rows_tests), and the C runtime's malloc, realloc, free (a CBlock);
-    // the guarded read is Windows' ReadProcessMemory of this process.
-    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows") {
+    // Both targets supply the memory wrappers used by RunTable, CBlock and guarded reads.
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").expect("Cargo target OS");
+    if matches!(target_os.as_str(), "windows" | "linux") {
         names.remove("x4c_virtual_alloc");
         names.remove("x4c_virtual_free");
         names.remove("x4c_malloc");

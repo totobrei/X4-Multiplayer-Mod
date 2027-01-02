@@ -438,8 +438,16 @@ static int tub_own_leave(unsigned k) {
     tub_cat(tub_own_log, sizeof(tub_own_log), "l%u:%u;", k, (unsigned)tub_calls[tub_claim("InstallShipMod")]);
     return tub_own_fail != 2;
 }
-static int tub_apply_credit(unsigned slot, uint64_t tick, unsigned *lua_ids, unsigned *lua_count,
-                            int decline) {
+enum {
+    TUB_DECLINE_SALE = 2,
+    TUB_DECLINE_REPAIR = 3,
+    TUB_DECLINE_LICENCE = 4,
+    TUB_DECLINE_MOD = 5,
+    TUB_DECLINE_MOD_PAYMENT = 6,
+    TUB_DECLINE_REMOVAL = 7
+};
+static int tub_apply_balance(unsigned slot, uint64_t tick, unsigned *lua_ids, unsigned *lua_count,
+                             int insufficient, uint64_t refit) {
     tub_rows[0] = 0;
     if (lua_count) {
         *lua_count = 0;
@@ -462,7 +470,7 @@ static int tub_apply_credit(unsigned slot, uint64_t tick, unsigned *lua_ids, uns
             continue;
         }
         for (;;) {
-            char what[128];
+            char what[128] = "";
             unsigned lua = 0, length = 0;
             const unsigned char *payload = NULL;
             const char *w2 = NULL;
@@ -483,8 +491,70 @@ static int tub_apply_credit(unsigned slot, uint64_t tick, unsigned *lua_ids, uns
                 if (lua_ids) {
                     lua_ids[(*lua_count)++] = lua;
                 }
-                assert(!decline || (lua == 2 && !strcmp(hex, "0405")));
-                assert(uibuild_lua_done(slot, !decline));
+                if (insufficient == TUB_DECLINE_REMOVAL) {
+                    assert(lua == 5);
+#ifndef X4MP_RUST_UI_BUILD
+                    const uibuild_workbench *order = &uibuild_workbenches[slot - 1];
+                    assert(order->last == 1 && (refit ? order->shield : order->weapon) &&
+                           order->component == 0x7002 &&
+                           !order->ware_length && !order->payment_length);
+#endif
+                    assert(uibuild_lua_done(slot, 0));
+                    continue;
+                }
+                if (insufficient == TUB_DECLINE_MOD || insufficient == TUB_DECLINE_MOD_PAYMENT) {
+                    if (lua == 5) {
+#ifndef X4MP_RUST_UI_BUILD
+                        const uibuild_workbench *order = &uibuild_workbenches[slot - 1];
+                        assert(order->component == 0x7002 && order->ware_length == 4 &&
+                               !memcmp(order->ware, "modx", 4));
+                        assert(order->payment_length == (refit ? 1u : 0u));
+                        assert(!refit || order->payment[0] == 8);
+#endif
+                    } else {
+                        assert(lua == 1 && insufficient == TUB_DECLINE_MOD_PAYMENT);
+                    }
+                    assert(uibuild_lua_done(slot, lua == 5 && insufficient == TUB_DECLINE_MOD_PAYMENT));
+                    continue;
+                }
+                if (insufficient == TUB_DECLINE_SALE) {
+                    assert(lua == 2 && !strcmp(what, "sale"));
+#ifndef X4MP_RUST_UI_BUILD
+                    uibuild_rx *x = &uibuild_rx_slot[slot - 1];
+                    unsigned count = 0, at = x->at, record = x->record;
+                    uint64_t ships[UIBUILD_RECORDS_CAP];
+                    assert(uibuild_sale_targets(x, slot, ships, &count));
+                    assert(count == 2 && ships[0] == 0x7003 && ships[1] == 0x7001);
+                    assert(x->at == at && x->record == record);
+#endif
+                } else if (insufficient == TUB_DECLINE_REPAIR) {
+                    assert(lua == 1 || lua == 4);
+                } else if (insufficient == TUB_DECLINE_LICENCE) {
+                    assert(lua == 1 && !strcmp(what, "licence"));
+#ifndef X4MP_RUST_UI_BUILD
+                    uibuild_rx *x = &uibuild_rx_slot[slot - 1];
+                    unsigned at = x->at, record = x->record;
+                    unsigned char target[32];
+                    const uint64_t station = 0x7003;
+                    const float dimensions[] = {4000, 4000, 4000, 10, 20, 30};
+                    assert(uibuild_licence_target(x, target, &w2));
+                    assert(!memcmp(target, &station, 8) && !memcmp(target + 8, dimensions, 24));
+                    assert(x->at == at && x->record == record);
+#endif
+                } else if (insufficient) {
+                    assert(lua == 1 && !strcmp(what, "purchase"));
+#ifndef X4MP_RUST_UI_BUILD
+                    uibuild_rx *x = &uibuild_rx_slot[slot - 1];
+                    unsigned at = x->at, record = x->record, count = 0;
+                    uint64_t ids[UIBUILD_RECORDS_CAP];
+                    assert(uibuild_refit_targets(x, ids, &count, &w2));
+                    assert(x->at == at && x->record == record);
+                    assert(refit ? (count == 1 && ids[0] == refit) : !count);
+#else
+                    (void)refit;
+#endif
+                }
+                assert(uibuild_lua_done(slot, !insufficient));
                 continue;
             }
             tub_cat(tub_rows, sizeof(tub_rows), "%s|", what);
@@ -494,7 +564,7 @@ static int tub_apply_credit(unsigned slot, uint64_t tick, unsigned *lua_ids, uns
     return result;
 }
 static int tub_apply(unsigned slot, uint64_t tick, unsigned *lua_ids, unsigned *lua_count) {
-    return tub_apply_credit(slot, tick, lua_ids, lua_count, 0);
+    return tub_apply_balance(slot, tick, lua_ids, lua_count, 0, 0);
 }
 static void tub_reset_counts(void) {
     memset(tub_calls, 0, sizeof(tub_calls));
@@ -979,7 +1049,7 @@ static void tub_test_sale(void) {
     assert(tub_calls[sell] == 4);
     /* A failed credit does not authorize either hull or consume a reservation in this step. */
     tub_sell_selection(TUB_SHIP, TUB_FIRST);
-    assert(tub_apply_credit(1, 554, NULL, NULL, 1) == 1 &&
+    assert(tub_apply_balance(1, 554, NULL, NULL, TUB_DECLINE_SALE, 0) == 1 &&
            !strcmp(tub_rows, "lua2:0405|SellPlayerShip skipped=unpaid|SellPlayerShip skipped=unpaid|done|"));
     assert(tub_calls[sell] == 4);
     assert(tub_apply(2, 554, NULL, NULL) == 1 && tub_calls[sell] == 6);
@@ -1373,6 +1443,37 @@ static void test_ui_build(void) {
     assert(tub_apply(1, 504, NULL, NULL) == 1 &&
            strstr(tub_rows, "ReserveBuildPlot=0|PayBuildPlotSize skipped=depends"));
     tub_plot_answer = 0x7003;
+    /* A second pilot paying for the same extension. The refusal suppresses
+     * only its paired plot call. The other unpaired payment stays independent. */
+    {
+        const char *why = "";
+        static const unsigned char marker[] = {1, 2, 3};
+#ifndef X4MP_RUST_UI_BUILD
+        const int saved_long = uibuild_stream.enabled;
+        for (int stream = 0; stream <= 1; stream++) {
+            uibuild_stream.enabled = stream;
+#else
+        {
+#endif
+            tub_reset_counts();
+            tub_capture_phase(1);
+            assert(uibuild_add_lua(1, marker, sizeof(marker), 0, &why));
+            ((tub_pay_fn)tub_entry("PayBuildPlotSize"))(0x7003, size, center);
+            ((tub_pay_fn)tub_entry("PayBuildPlotSize"))(0x7001, size, center);
+            tub_capture_phase(0);
+            assert(uibuild_flush("licence"));
+            tub_take_queue();
+            memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+            assert(tub_apply_balance(2, 505, NULL, NULL, TUB_DECLINE_LICENCE, 0) == 1);
+            assert(tub_calls[3] == 1 &&
+                   strstr(tub_rows, "lua1:010203|PayBuildPlotSize skipped=unpaid|PayBuildPlotSize|done|"));
+            assert(tub_apply(1, 506, NULL, NULL) == 1 && tub_calls[3] == 3);
+            assert(strstr(tub_rows, "lua1:010203|PayBuildPlotSize|PayBuildPlotSize|done|"));
+        }
+#ifndef X4MP_RUST_UI_BUILD
+        uibuild_stream.enabled = saved_long;
+#endif
+    }
 #ifdef X4_RUST_BRIDGE
     /* A slider drawn on before its first steps have landed (each step is an addition to the one before): the sizes to
      * reach go out, so each apply adds what is missing where the plot stands then, and never past X4's 20 km. */
@@ -1432,6 +1533,245 @@ static void test_ui_build(void) {
     }
 #endif
     tub_test_plot_move();
+    /* A player can confirm an open upgrade after another player has sold its hull.
+     * Exercise both a free order and an order after a repair signal. Even if Lua
+     * accepted both records, the native call must reject the ship before dispatch. */
+    {
+        void *(*saved_owner)(void *) = uitrade_owner_fn;
+        void *saved_pf = *uitrade_player_faction();
+        uitrade_owner_fn = tub_plot_owner_fake;
+        *uitrade_player_faction() = tub_plot_player_faction;
+        tub_plot_owner_target = tub_plot_player_faction;
+        tub_sell_selection(0x7003, 0);
+        assert(tub_apply(2, 555, NULL, NULL) == 1 && tub_calls[tub_claim("SellPlayerShip")] == 1);
+        const char *why = "";
+        static const unsigned char marker[] = {1, 2, 3};
+        tub_capture_phase(1);
+        tub_bt6_fn equip = (tub_bt6_fn)tub_entry("AddBuildTask6");
+        uibuild_loadout2 repair_loadout = {0};
+        uibuild_xferinfo2 repair_crew = {0};
+        assert(equip(0x7004, 0x7003, "m", &repair_loadout, 0, &repair_crew, 0, "Free", NULL));
+        assert(uibuild_add_lua(1, marker, sizeof(marker), 0, &why));
+        assert(uibuild_add_lua(4, marker, sizeof(marker), 0, &why));
+        uint64_t task = equip(0x7004, 0x7003, "m", &repair_loadout, 500, &repair_crew, 0, "Combined", NULL);
+        assert(task);
+        ((tub_money_fn)tub_entry("SetBuildTaskTransferredMoney"))(task, 500);
+        assert(equip(0x7004, 0x7005, "m", &repair_loadout, 0, &repair_crew, 0, "Independent", NULL));
+        tub_capture_phase(0);
+        assert(uibuild_flush("refit"));
+        tub_take_queue();
+        memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+        assert(tub_apply(1, 555, NULL, NULL) == 1 && tub_calls[0] == 1 && !tub_calls[1]);
+        assert(strstr(tub_rows,
+                      "AddBuildTask6 skipped=already_sold|SetBuildTaskTransferredMoney skipped=depends|"));
+        tub_plot_owner_target = tub_plot_other_faction;
+        memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+        assert(tub_apply(1, 556, NULL, NULL) == 1 && tub_calls[0] == 2 && !tub_calls[1]);
+        assert(strstr(tub_rows, "AddBuildTask6 skipped=owner|SetBuildTaskTransferredMoney skipped=depends|"));
+        tub_plot_owner_target = tub_plot_player_faction;
+        memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+        assert(tub_apply(1, 557, NULL, NULL) == 1 && tub_calls[0] == 5 && tub_calls[1] == 1);
+        /* This time the ship is still ours but the combined payment was refused.
+         * The two free orders can run. A later successful payment can fund the refit. */
+        memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+        assert(tub_apply_balance(2, 558, NULL, NULL, TUB_DECLINE_REPAIR, 0) == 1);
+        assert(tub_calls[0] == 7 && tub_calls[1] == 1);
+        assert(strstr(tub_rows,
+                      "AddBuildTask6 skipped=unpaid|SetBuildTaskTransferredMoney skipped=depends|"));
+        memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+        assert(tub_apply(2, 559, NULL, NULL) == 1 && tub_calls[0] == 10 && tub_calls[1] == 2);
+        uitrade_owner_fn = saved_owner;
+        *uitrade_player_faction() = saved_pf;
+        tub_reset_counts();
+    }
+    /* A shopping-list entry may pay for two hulls in one transfer. Apply the same
+     * captured entry with and without the funds. Neither task may survive a refusal. */
+    {
+        const char *why = "";
+        static const unsigned char payment[] = {1, 2, 3};
+        tub_reset_counts();
+        tub_capture_phase(1);
+        assert(uibuild_add_lua(1, payment, sizeof(payment), 0, &why));
+        for (int i = 0; i < 2; ++i) {
+            uint64_t task = ((tub_bt6_fn)tub_entry("AddBuildTask6"))(0x7001, 0, "m", &loadout, 120000, &xfer,
+                                                                     0, "Order", &info);
+            assert(task);
+            ((tub_money_fn)tub_entry("SetBuildTaskTransferredMoney"))(task, 120000);
+        }
+        tub_capture_phase(0);
+        assert(uibuild_flush("purchase"));
+        tub_take_queue();
+        memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+        assert(tub_apply_balance(1, 505, NULL, NULL, 1, 0) == 1);
+        assert(!tub_calls[0] && !tub_calls[1]);
+        assert(strstr(tub_rows,
+                      "AddBuildTask6 skipped=unpaid|SetBuildTaskTransferredMoney skipped=depends|"
+                      "AddBuildTask6 skipped=unpaid|SetBuildTaskTransferredMoney skipped=depends|"));
+        memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+        assert(tub_apply(1, 506, NULL, NULL) == 1 && tub_calls[0] == 2 && tub_calls[1] == 2);
+    }
+#ifndef X4MP_RUST_UI_BUILD
+    /* A replacement for a docked ship is linked to its own payment. A debit refused
+     * because the ship already has a refit cannot start or fund another job. */
+    {
+        const char *why = "";
+        static const unsigned char payment[] = {1, 2, 3};
+        tub_reset_counts();
+        tub_capture_phase(1);
+        assert(uibuild_add_lua(1, payment, sizeof(payment), 0, &why));
+        uint64_t task = ((tub_bt6_fn)tub_entry("AddBuildTask6"))(0x7001, 0x7003, "m", &loadout, 120000, &xfer,
+                                                                 0, "Refit", &info);
+        assert(task);
+        ((tub_money_fn)tub_entry("SetBuildTaskTransferredMoney"))(task, 120000);
+        tub_capture_phase(0);
+        assert(uibuild_flush("refit"));
+        tub_take_queue();
+        memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+        assert(tub_apply_balance(1, 507, NULL, NULL, 1, 0x7003) == 1);
+        assert(!tub_calls[0] && !tub_calls[1]);
+        assert(strstr(tub_rows,
+                      "AddBuildTask6 skipped=unpaid|SetBuildTaskTransferredMoney skipped=depends|"));
+    }
+    /* Each queued ship claim is reviewed with two resolved IDs, without
+     * consuming the record. A refusal must not dispatch the second pod. */
+    {
+        typedef unsigned char (*tub_claim_ship_fn)(uint64_t, uint64_t);
+        const unsigned call = tub_claim("ClaimShip");
+        tub_reset_counts();
+        tub_capture_phase(1);
+        assert(((tub_claim_ship_fn)tub_entry("ClaimShip"))(0x7001, 0x7002) == 1);
+        tub_capture_phase(0);
+        assert(uibuild_flush("claim"));
+        tub_take_queue();
+        for (int vote = -3; vote <= 1; vote++) {
+            if (!vote) {
+                continue;
+            }
+            memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+            const char *why = NULL;
+            const unsigned char *payload = NULL;
+            unsigned lua = 0, length = 0;
+            char what[128] = "";
+            uint64_t ids[6] = {0};
+            InterlockedExchange(&uirep_replaying, 1);
+            int ready = 0;
+            for (unsigned j = 0; j < tub_wire_count; j++) {
+                if (tub_wire[j].op == UIBUILD_OP_PART) {
+                    ready = uibuild_part(1, tub_wire[j].data, tub_wire[j].length, &why);
+                    assert(ready >= 0);
+                }
+            }
+            assert(ready == 1);
+            assert(uibuild_step_reviewed(1, 506, what, sizeof(what), &lua, &payload, &length, &why, NULL, 0,
+                                         ids) == 4);
+            assert(!tub_calls[call] && !uibuild_rx_slot[0].record && ids[0] == 0x7001 && ids[1] == 0x7002);
+            assert(uibuild_step_reviewed(1, 506, what, sizeof(what), &lua, &payload, &length, &why, NULL,
+                                         vote, ids) == 1);
+            assert(tub_calls[call] == (vote == 1));
+            assert(!strcmp(what, vote == -3   ? "ClaimShip skipped=claim_unknown"
+                                 : vote == -2 ? "ClaimShip skipped=claim_changed"
+                                 : vote == -1 ? "ClaimShip skipped=claim_pending"
+                                              : "ClaimShip=1"));
+            assert(!uibuild_step(1, 506, what, sizeof(what), &lua, &payload, &length, &why, NULL));
+            InterlockedExchange(&uirep_replaying, 0);
+        }
+    }
+    /* A captain assignment reviews the source and exact NPC seed on both
+     * peers before consuming the row. A refusal must not call stock code. */
+    {
+        const unsigned call = tub_claim("AssignHiredActor");
+        uibuild_actor actor = {0, 0x7002, UINT64_C(0xf000000000000001)};
+        tub_reset_counts();
+        tub_capture_phase(1);
+        assert(((tub_assign_fn)tub_entry("AssignHiredActor"))(&actor, 0x7001, "aipilot", NULL, 0) ==
+               tub_no_reason);
+        tub_capture_phase(0);
+        assert(uibuild_flush("captain"));
+        tub_take_queue();
+        for (int vote = -3; vote <= 1; vote++) {
+            if (!vote) {
+                continue;
+            }
+            memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+            const char *why = NULL;
+            const unsigned char *payload = NULL;
+            unsigned lua = 0, length = 0;
+            char what[128] = "";
+            uint64_t ids[6] = {0};
+            InterlockedExchange(&uirep_replaying, 1);
+            int ready = 0;
+            for (unsigned j = 0; j < tub_wire_count; j++) {
+                if (tub_wire[j].op == UIBUILD_OP_PART) {
+                    ready = uibuild_part(1, tub_wire[j].data, tub_wire[j].length, &why);
+                    assert(ready >= 0);
+                }
+            }
+            assert(ready == 1);
+            assert(uibuild_step_reviewed(1, 508, what, sizeof(what), &lua, &payload, &length, &why, NULL, 0,
+                                         ids) == 5);
+            assert(!tub_calls[call] && !uibuild_rx_slot[0].record);
+            assert(!memcmp(ids, &actor, sizeof(actor)) && ids[3] == 0x7001);
+            assert(uibuild_step_reviewed(1, 508, what, sizeof(what), &lua, &payload, &length, &why, NULL,
+                                         vote, ids) == 1);
+            assert(tub_calls[call] == (vote == 1));
+            assert(!strcmp(what, vote == -3   ? "AssignHiredActor skipped=post_unknown"
+                                 : vote == -2 ? "AssignHiredActor skipped=post_changed"
+                                 : vote == -1 ? "AssignHiredActor skipped=person_changed"
+                                              : "AssignHiredActor=ok"));
+            assert(!uibuild_step(1, 508, what, sizeof(what), &lua, &payload, &length, &why, NULL));
+            InterlockedExchange(&uirep_replaying, 0);
+        }
+    }
+    /* A regular swap needs both lists, with exact uint64_t seeds. A review
+     * must not run or consume the record. Test both outcomes on the same batch. */
+    {
+        uint64_t send[] = {UINT64_C(0xf000000000000001), UINT64_C(0xf000000000000002)};
+        uint64_t receive[] = {UINT64_C(0x8000000000000003)};
+        const unsigned call = tub_claim("PerformCrewExchange2");
+        tub_reset_counts();
+        tub_capture_phase(1);
+        tub_exchange_result query = ((tub_exchange_fn)tub_entry("PerformCrewExchange2"))(
+                0x7001, 0x7002, send, 2, receive, 1, 0, 0, 0, 0);
+        assert(query.reason == tub_no_reason);
+        tub_capture_phase(0);
+        assert(uibuild_flush("crew"));
+        tub_take_queue();
+        for (int vote = -2; vote <= 1; vote++) {
+            if (!vote) {
+                continue;
+            }
+            memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+            const char *why = NULL;
+            const unsigned char *payload = NULL;
+            unsigned lua = 0, length = 0;
+            char what[128] = "";
+            uint64_t crew[6] = {0};
+            InterlockedExchange(&uirep_replaying, 1);
+            int ready = 0;
+            for (unsigned j = 0; j < tub_wire_count; j++) {
+                if (tub_wire[j].op == UIBUILD_OP_PART) {
+                    ready = uibuild_part(1, tub_wire[j].data, tub_wire[j].length, &why);
+                    assert(ready >= 0);
+                }
+            }
+            assert(ready == 1);
+            assert(uibuild_step_reviewed(1, 507, what, sizeof(what), &lua, &payload, &length, &why, NULL, 0,
+                                         crew) == 3);
+            assert(!tub_calls[call] && !uibuild_rx_slot[0].record);
+            assert(crew[0] == 0x7001 && crew[1] == 0x7002 && crew[3] == 2 && crew[5] == 1);
+            assert(!memcmp((const void *)(uintptr_t)crew[2], send, sizeof(send)));
+            assert(!memcmp((const void *)(uintptr_t)crew[4], receive, sizeof(receive)));
+            assert(uibuild_step_reviewed(1, 507, what, sizeof(what), &lua, &payload, &length, &why, NULL,
+                                         vote, crew) == 1);
+            assert(tub_calls[call] == (vote == 1));
+            assert(!strcmp(what, vote == -2   ? "PerformCrewExchange2 skipped=crew_full"
+                                 : vote == -1 ? "PerformCrewExchange2 skipped=crew_changed"
+                                              : "PerformCrewExchange2=ok"));
+            assert(!uibuild_step(1, 507, what, sizeof(what), &lua, &payload, &length, &why, NULL));
+            InterlockedExchange(&uirep_replaying, 0);
+        }
+    }
+#endif
     /* ---- crew: the exchange answers with X4's own answer to the same call as a query, the apply runs it for real ---- */
     tub_reset_counts();
     tub_capture_phase(1);
@@ -1574,6 +1914,141 @@ static void test_ui_build(void) {
     tub_reset_counts();
     assert(tub_apply(2, 506, NULL, NULL) == 1 && tub_calls[tub_claim("InstallPaintMod")] == 1);
     pstk_capture_slot = 1;
+    /* A standalone removal is a two-record group. A short installation
+     * cannot stand in for it. Old journals have an unguarded native call. */
+    {
+        const char *why = "";
+        const unsigned char remove = 9, install = 8;
+        const char *gun = "DismantleWeaponMod";
+        tub_capture_phase(1);
+        assert(uibuild_add_lua(5, &remove, 1, 0, &why));
+        ((tub_dismantle_fn)tub_entry(gun))(0x7002);
+        tub_capture_phase(0);
+        assert(uibuild_flush("test"));
+        tub_take_queue();
+        memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+        tub_reset_counts();
+        assert(tub_apply_balance(1, 506, NULL, NULL, TUB_DECLINE_REMOVAL, 0) == 1);
+        assert(!tub_calls[tub_claim(gun)] && strstr(tub_rows, "DismantleWeaponMod skipped=mod_changed|"));
+        memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+        tub_reset_counts();
+        assert(tub_apply(1, 506, NULL, NULL) == 1 && tub_calls[tub_claim(gun)] == 1);
+        for (unsigned variant = 0; variant < 4; ++variant) {
+            tub_capture_phase(1);
+            assert(uibuild_add_lua(5, variant == 0 ? &install : &remove, 1, 0, &why));
+            if (variant != 1) {
+                ((tub_dismantle_fn)tub_entry(variant == 2 ? "DismantleShipMod" : gun))(0x7002);
+            }
+            if (variant == 3) {
+                ((tub_mod_fn)tub_entry("InstallWeaponMod"))(0x7002, "modx");
+            }
+            tub_capture_phase(0);
+            assert(!uibuild_flush("test") && !uibuild_open_records && !uirep_queue_count);
+        }
+        tub_capture_phase(1);
+        ((tub_dismantle_fn)tub_entry(gun))(0x7002);
+        tub_capture_phase(0);
+        assert(uibuild_flush("test"));
+        tub_take_queue();
+        memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+        tub_reset_counts();
+        assert(tub_apply(1, 506, NULL, NULL) == 1 && tub_calls[tub_claim(gun)] == 1);
+    }
+    /* Main shields use the hull for both references and an empty group.
+     * The installation references that first string in the batch. */
+    for (unsigned install = 0; install < 2; ++install) {
+        typedef void (*shield_remove_fn)(uint64_t, uint64_t, const char *);
+        typedef unsigned char (*shield_install_fn)(uint64_t, uint64_t, const char *, const char *);
+        const char *why = "";
+        const unsigned char marker = install ? 8 : 9, debit = 8;
+        shield_remove_fn remove = (shield_remove_fn)tub_entry("DismantleShieldMod");
+        shield_install_fn apply = (shield_install_fn)tub_entry("InstallShieldMod");
+        tub_capture_phase(1);
+        assert(uibuild_add_lua(5, &marker, 1, 0, &why));
+        remove(0x7002, 0x7002, "");
+        if (install) {
+            assert(uibuild_add_lua(1, &debit, 1, 1, &why));
+            assert(apply(0x7002, 0x7002, "", "modx") == 1);
+        }
+        tub_capture_phase(0);
+        assert(uibuild_flush("test"));
+        tub_take_queue();
+        memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+        tub_reset_counts();
+        assert(tub_apply_balance(1, 506, NULL, NULL, install ? TUB_DECLINE_MOD : TUB_DECLINE_REMOVAL, 1) == 1);
+        assert(!tub_calls[tub_claim("DismantleShieldMod")] && !tub_calls[tub_claim("InstallShieldMod")]);
+        assert(strstr(tub_rows, "DismantleShieldMod skipped=mod_changed|"));
+        memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+        tub_reset_counts();
+        assert(tub_apply(1, 506, NULL, NULL) == 1);
+        assert(tub_calls[tub_claim("DismantleShieldMod")] == 1 && tub_calls[tub_claim("InstallShieldMod")] == install);
+        tub_capture_phase(1);
+        assert(uibuild_add_lua(5, &marker, 1, 0, &why));
+        remove(0x7002, 0x7002, install ? "" : "turret_A");
+        if (install) {
+            apply(0x7002, 0x7003, "", "modx");
+        }
+        tub_capture_phase(0);
+        assert(!uibuild_flush("test") && !uibuild_open_records && !uirep_queue_count);
+    }
+    /* A refused chassis or weapon change preserves the old roll, parts and money.
+     * A later independent installation reads the same interned ware. */
+    for (unsigned variant = 0; variant < 4; ++variant) {
+        const unsigned paid = variant & 1, weapon = variant >> 1;
+        const char *dismantle = weapon ? "DismantleWeaponMod" : "DismantleShipMod";
+        const char *install = weapon ? "InstallWeaponMod" : "InstallShipMod";
+        const char *why = "";
+        const unsigned char marker = 7, debit = 8;
+        tub_capture_phase(1);
+        assert(uibuild_add_lua(5, &marker, 1, 0, &why));
+        ((tub_dismantle_fn)tub_entry(dismantle))(0x7002);
+        if (paid) {
+            assert(uibuild_add_lua(1, &debit, 1, 1, &why));
+        }
+        assert(((tub_mod_fn)tub_entry(install))(0x7002, "modx") == 1);
+        assert(((tub_mod_fn)tub_entry(install))(0x7003, "modx") == 1);
+        tub_capture_phase(0);
+        assert(uibuild_flush("test"));
+        tub_take_queue();
+        for (int decline = TUB_DECLINE_MOD; decline <= TUB_DECLINE_MOD_PAYMENT; ++decline) {
+            if (!paid && decline == TUB_DECLINE_MOD_PAYMENT) {
+                continue;
+            }
+            memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+            tub_reset_counts();
+            assert(tub_apply_balance(1, 506, NULL, NULL, decline, paid) == 1);
+            assert(tub_calls[tub_claim(dismantle)] ==
+                   (unsigned)(decline == TUB_DECLINE_MOD_PAYMENT));
+            assert(tub_calls[tub_claim(install)] == 1 &&
+                   strstr(tub_seen[tub_claim(install)], "7003;'modx';"));
+            assert(strstr(tub_rows, weapon ? "InstallWeaponMod skipped=depends|InstallWeaponMod=1|done|"
+                                           : "InstallShipMod skipped=depends|InstallShipMod=1|done|"));
+            if (decline == TUB_DECLINE_MOD) {
+                assert(strstr(tub_rows, weapon ? "DismantleWeaponMod skipped=mod_changed|"
+                                               : "DismantleShipMod skipped=mod_changed|"));
+                assert(!!strstr(tub_rows, "TransferPlayerMoneyTo skipped=depends|") == (int)paid);
+            }
+        }
+        memset(uibuild_rx_slot, 0, sizeof(uibuild_rx_slot));
+        tub_reset_counts();
+        assert(tub_apply(1, 506, NULL, NULL) == 1 && tub_calls[tub_claim(dismantle)] == 1 &&
+               tub_calls[tub_claim(install)] == 2);
+        tub_capture_phase(1);
+        assert(uibuild_add_lua(5, &marker, 1, 0, &why));
+        ((tub_dismantle_fn)tub_entry(dismantle))(0x7002);
+        if (paid) {
+            ((tub_mod_fn)tub_entry(install))(0x7003, "modx");
+        }
+        tub_capture_phase(0);
+        assert(!uibuild_flush("test") && !uibuild_open_records && !uirep_queue_count);
+        /* Identical component references cannot link different kinds of modification. */
+        tub_capture_phase(1);
+        assert(uibuild_add_lua(5, &marker, 1, 0, &why));
+        ((tub_dismantle_fn)tub_entry(dismantle))(0x7002);
+        ((tub_mod_fn)tub_entry(weapon ? "InstallShipMod" : "InstallWeaponMod"))(0x7002, "modx");
+        tub_capture_phase(0);
+        assert(!uibuild_flush("test") && !uibuild_open_records && !uirep_queue_count);
+    }
     tub_capture_phase(1);
     ((tub_mod_fn)tub_entry("InstallShipMod"))(0x7002, "modx");
     tub_capture_phase(0);

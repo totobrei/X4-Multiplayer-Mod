@@ -11,8 +11,9 @@ local function pack(...) return {n=select('#',...),...} end   -- LuaJIT without 
 K.FAMILY={build=4096,assets=8192}   -- players/input/pilot_inputs.h UIREP_FAMILY_BUILD / _ASSETS
 K.OP_PART=0x50                      -- presentation/ui/replay/ui_replay.h UIBUILD_OP_PART: a part of a batch
 -- Lua records by their wire number (presentation/ui/menus/ui_build.h uibuild_lua_family) and the family each belongs to.
-K.LUA={'TransferPlayerMoneyTo','TransferMoneyToPlayer','SetComponentName','SignalObject'}
-K.LUA_FAMILY={'build','build','assets','build'}
+-- Entry 5 is a condition for a group of calls, never a game global.
+K.LUA={'TransferPlayerMoneyTo','TransferMoneyToPlayer','SetComponentName','SignalObject','ShipModOffer'}
+K.LUA_FAMILY={'build','build','assets','build','assets'}
 K.REPAIR_SIGNAL='repairs_initiate'   -- SignalObject(shipyard, 'repairs_initiate', ship, ...): md build.shiptrader repairs
 -- Commit scopes: inside these stock menu functions money moves (and the repair signal goes) as part of the batch the
 -- function's build calls make. Outside them the money calls are left to whatever else handles them (the trade family,
@@ -127,6 +128,7 @@ K.LONG_TOO_LARGE='Multiplayer: that station change is larger than multiplayer ca
 K.SALE_REFUSED='Multiplayer: ship sale cancelled. Check the owner and selected ships.'
 K.SALE_INCOMPLETE='Multiplayer: the ship sale could not be sent in full. Nothing was sold. Check the selection or sell fewer ships.'
 K.CANCEL_GONE='Multiplayer: the order is no longer in the queue - nothing was cancelled.'
+K.CANCEL_REFUSED='Multiplayer: X4 did not cancel one or more of the requested orders.'
 -- Another player's ship (a slot ship of a slot other than `slot`; p.slot_ships() -> {decimal=slot}): the native half's
 -- uibuild_other_ship for the Lua records. A value that is no component is no ship.
 function K.other_ship(p,id,slot)
@@ -195,6 +197,17 @@ end
 function K.confirm_hold(S,menu,scope,args)
  local p=S.p
  local station=K.menu_station(p,menu)
+ -- A dirty editor is still showing its old map. The native capture would otherwise
+ -- stamp that draft with the *current* station base and allow it to replace a peer's work.
+ local draft=S.old_draft
+ if draft and draft.menu==menu and draft.station==station and menu.haschanges then
+  local fp=p.gate.ui_build_planned(station)
+  if fp and fp~=draft.base then
+   p.log('UI_BUILD_CONFIRM_STALE tick='..tostring(S.tick)..' station='..station..' base='..draft.base..' planned='..fp)
+   if p.notify then pcall(p.notify,'Multiplayer: another pilot changed this station. Cancel your module changes to load the new plan before confirming.') end
+   return true
+  end
+ end
  local text=K.plan_text(menu)
  if S.confirm_release or not S.sending then
   S.last_plan={station=station,text=text}
@@ -223,7 +236,7 @@ function K.confirm_release(S,how)
  if how~='close' and (K.shown_menu(p,m.name)~=m or K.menu_station(p,m)~=h.station) then
   log('UI_BUILD_CONFIRM_DROPPED tick='..tostring(S.tick or '-')..' station='..tostring(h.station)..' why=menu_gone')
   if p.notify then pcall(p.notify,K.CONFIRM_LOST) end
-  if p.replay and p.replay.say then p.replay.say(K.CONFIRM_LOST) end
+  if p.replay and p.replay.say then p.replay.say(K.CONFIRM_LOST,'build_refused') end
   return
  end
  local fn=m[h.scope:match('%.(.+)$')]
@@ -301,6 +314,16 @@ function K.shown_menu(p,name)
   if type(menu)=='table' and menu.name==name then return menu.shown and menu or nil end
  end
 end
+-- The build receipt and the general replay counter can both request a redraw before the
+-- assigned builder is visible. Keep one pending request for the page it came from.
+function K.station_refresh(S,m,when)
+ if m.haschanges or m.loadoutMode then
+  S.station_deferred={menu=m,container=m.container}
+ else
+  S.station_deferred=nil
+  m.refresh=m.refresh or when
+ end
+end
 -- The builders of the open station page. The stock page counts them only while it is drawn, and it opens again in the click
 -- that sends one. In a session the order lands some steps later, and X4 notes the ship as this station's builder only in the
 -- first turn of its order's script, which no call tells us: the page went on saying that there is none, and the player hired
@@ -310,12 +333,17 @@ function K.builders_frame(S,p,tick)
  local m=K.shown_menu(p,'StationConfigurationMenu')
  local list=m and m.constructionvessels
  if type(list)~='table' or not m.buildstorage or m.buildstorage==0 or m.activatemap then S.builders_drawn=nil;return end
- local now=tonumber(p.C.GetNumAssignedConstructionVessels(m.buildstorage))
+ -- A pending plan or loadout must survive the redraw. A redraw already due needs no second request.
+ if m.noupdate or m.haschanges or m.loadoutMode or m.updatePlan or m.contextMenuMode or m.contextMode or m.holomap==0 then return end
+ local elapsed=p.env.getElapsedTime and p.env.getElapsedTime() or 0
+ if m.refresh and m.refresh<=elapsed then return end
+ local now=K.viewed(p,function() return tonumber(p.C.GetNumAssignedConstructionVessels(m.buildstorage)) end)
+ if not now then return end
  if now==#list then S.builders_drawn=nil;return end
  local key=tostring(m.buildstorage)..':'..tostring(now)
- if S.builders_drawn==key or m.noupdate or m.contextMode then return end   -- a slider held, a box open: next frame again
+ if S.builders_drawn==key then return end
  S.builders_drawn=key
- m.refresh=(p.env.getElapsedTime and p.env.getElapsedTime() or 0)-1
+ m.refresh=elapsed-1
  p.log(string.format('UI_BUILD_BUILDERS tick=%s shown=%d now=%s',tostring(tick),#list,tostring(now)))
 end
 -- The station overview (Logical Station Overview) draws its open node, or the whole chart, right after each of its
@@ -515,12 +543,14 @@ end
 -- player has no unconfirmed changes, and is told to this player when it has (its own Confirm would replace that plan
 -- with one that does not hold the other player's modules). Money and builders: the plan side is drawn again. The
 -- map's plot list: this player's new plot is selected as the stock map selects it when ReserveBuildPlot answers.
-function K.applied(S,p,slot,seen)
+function K.applied(S,p,slot,seen,dropped)
  local own=slot==(p.own_slot or 1)
  local now=p.env.getElapsedTime and p.env.getElapsedTime() or 0
  local plan,other,plot,mod_changed=false,false,nil,false
  for _,what in ipairs(seen) do
-  if what:find('^SetConstructionSequenceFromConstructionMap') or what:find('^CancelConstruction') then plan=true
+  if what:find('^SetConstructionSequenceFromConstructionMap') then
+   if own or not what:find(' skipped=',1,true) then plan=true end
+  elseif what:find('^CancelConstruction') then plan=true
   elseif what:find('^ReserveBuildPlot=') then plot=what:match('^ReserveBuildPlot=(%d+)$')
   else
    other=true
@@ -552,13 +582,14 @@ function K.applied(S,p,slot,seen)
  if station then
   if plan then
    if own then S.plan_pending=nil end
-   local id=K.plan_station(seen)
+   local id,task,base=K.plan_station(seen)
    K.plan_row(S,p,station,slot,seen)
    if id and not own and id~=K.menu_station(p,station) then   -- another player's plan of another station: this one is as it was
    elseif own and S.plan_waiting then                          -- the shared wait opened at the click reloads (K.plan_wait)
-   elseif own or not station.haschanges then K.plan_settle_begin(S,p,station,slot,seen,now)
-   elseif p.notify then pcall(p.notify,'Multiplayer: another player changed the plan of this station. Cancel your module changes to see it.') end
-  elseif other then station.refresh=station.refresh or now end
+   elseif own or not K.keep_draft(S,p,station,id,task,base,dropped) then
+    K.plan_settle_begin(S,p,station,slot,seen,now)
+   end
+  elseif other then K.station_refresh(S,station,now) end
  end
  local map=K.shown_menu(p,'MapMenu')
  if map and own and plot and plot~='0' and map.mode=='selectbuildlocation' and type(map.updatePlotData)=='function' then
@@ -662,9 +693,12 @@ end
 K.PLAN_WHAT='^SetConstructionSequenceFromConstructionMap task=(%d) plan=(%x+) base=(%x+) station=(%d+)'
 -- The station of the batch's plan commit (its apply's row), or nil; the open station menu's station as decimal digits.
 function K.plan_station(seen)
- local id
- for _,what in ipairs(seen) do local _,_,_,s=what:match(K.PLAN_WHAT);id=s or id end
- return id
+ local id,task,base
+ for _,what in ipairs(seen) do
+  local t,_,b,s=what:match(K.PLAN_WHAT)
+  if t then id,task,base=s,t,b end
+ end
+ return id,task,base
 end
 function K.menu_station(p,station)
  return station and station.container and (tostring(p.env.ConvertIDTo64Bit(station.container)):gsub('ULL$','')) or nil
@@ -707,7 +741,7 @@ function K.plan_wait(S,menu)
   redraw=function()
    if S.plan_waiting==w then S.plan_waiting=nil end
    local fp=planned(id)
-   local taken=fp~=nil and fp~=base
+   local taken=task=='1' and fp~=nil and fp~=base
    -- the stock reload (the station's planned sequence into the editor) only when it shows what the player confirmed:
    -- X4 took the plan, or the player had no changes. Else the editor keeps the player's changes and one line says why
    -- (the owner's game of 19 Dec 2026, player 2: the reload drew the station's old plan over his edits, 'reset the plan')
@@ -725,6 +759,7 @@ function K.plan_wait(S,menu)
 end
 -- One line for an own Confirm whose plan is not the station's plan (K.plan_wait): by what its commit did on every client.
 K.PLAN_SKIPPED={plan_changed='the station\'s plan changed before yours arrived',plot_changed='the plot changed before your plan arrived',
+ plan_pending='a plan for this station was already accepted this tick',plan_limit='too many plans were accepted this tick',
  owner='the station is not your company\'s',gone='the station is gone',plan_off='station plans are not shared in this session',
  macro='a module of it is unknown to another player\'s game',connection='a module connection of it is unknown to another player\'s game'}
 function K.plan_kept_text(task,why)
@@ -756,27 +791,33 @@ function K.plan_late(p,U,id,base,planned)
 end
 -- The measurement at every plan apply this menu sees: its station's planned sequence then, the plan the map shows.
 function K.plan_row(S,p,station,slot,seen)
- local task,base,id
- for _,what in ipairs(seen) do
-  local t,_,b,s=what:match(K.PLAN_WHAT)
-  if t then task,base,id=t,b,s end
- end
+ local id,task,base=K.plan_station(seen)
  if not id or not p.gate.ui_build_planned then return end
  local fp,count=p.gate.ui_build_planned(id)
  local entries=type(station.constructionplan)=='table' and #station.constructionplan or -1
  p.log(string.format('UI_BUILD_PLAN_APPLIED tick=%s slot=%d station=%s task=%s base=%s planned=%s/%s map=%d shown=%s',tostring(S.tick),slot,id,task,base,
   tostring(fp),tostring(count),entries,tostring(K.menu_station(p,station)==id)))
 end
+-- The loadout page has its own haschanges flag. The player can also start editing
+-- between the peer's commit and the build storage script taking the new plan.
+function K.keep_draft(S,p,m,id,task,base,dropped)
+ if not (m.haschanges or m.loadoutMode) then return false end
+ if task=='0' then return true end
+ local old=S.old_draft
+ if task=='1' and not p.factions and p.gate.ui_build_planned and not (old and old.menu==m and old.station==id) then
+  S.old_draft={menu=m,station=id,base=base}
+ end
+ if p.notify and not (dropped and dropped==id) then
+  pcall(p.notify,'Multiplayer: another player changed the plan of this station. Cancel your module changes to see it.')
+ end
+ return true
+end
 -- Another player's commit of the station this menu shows (this player has no unconfirmed changes), from its apply: the
 -- shared wait opened at the apply (landed=false: the commit has run), the planned sequence no longer the commit's base.
 -- Without the replay core's menus, a cancel, a plan X4 refused (no task), another station or no reader: the reload at
 -- once, as before.
 function K.plan_settle_begin(S,p,station,slot,seen,now)
- local task,base,id
- for _,what in ipairs(seen) do
-  local t,_,b,s=what:match(K.PLAN_WHAT)
-  if t then task,base,id=t,b,s end
- end
+ local id,task,base=K.plan_station(seen)
  local U=p.replay and p.replay.menus
  local planned=p.gate.ui_build_planned
  if not task or task~='1' or not planned or not (U and U.wait) or id~=K.menu_station(p,station) or K.PLAN_SETTLE_OFF then station.updatePlan=now;return end
@@ -784,7 +825,10 @@ function K.plan_settle_begin(S,p,station,slot,seen,now)
   after=function() local fp=planned(id);return fp==nil or fp~=base end,
   redraw=function()
    local m=K.shown_menu(p,'StationConfigurationMenu')
-   if m and K.menu_station(p,m)==id then m.updatePlan=p.env.getElapsedTime and p.env.getElapsedTime() or 0 end
+   if m and K.menu_station(p,m)==id then
+    if slot~=(p.own_slot or 1) and K.keep_draft(S,p,m,id,task,base) then return end
+    m.updatePlan=p.env.getElapsedTime and p.env.getElapsedTime() or 0
+   end
   end}
 end
 -- The open menus read a plot again (K.applied's plot_settle): the stock menus do it right after ExtendBuildPlot and
@@ -796,7 +840,7 @@ function K.plot_settled(S,p,now)
  if station and type(station.plotData)=='table' and station.plotData.component and station.holomap and station.holomap~=0 then
   p.C.UpdateConstructionMapBuildPlot(station.holomap)
   station.updatePlotData(station.plotData.component)
-  station.refresh=station.refresh or now
+  K.station_refresh(S,station,now)
  end
  local map=K.shown_menu(p,'MapMenu')
  if map and map.infoTableMode=='plots' and type(map.plotData)=='table' and map.plotData.placed and map.plotData.component and map.holomap and map.holomap~=0 then
@@ -861,6 +905,7 @@ K.PLOT_PAID_TICKS=15
 K.PLOT_PAID_CDEFS={'typedef struct { float x; float y; float z; } Coord3D;',
  'typedef struct { float x; float y; float z; float yaw; float pitch; float roll; } UIPosRot;',
  'Coord3D GetBuildPlotSize(UniverseID stationid);','Coord3D GetPaidBuildPlotSize(UniverseID stationid);',
+ 'Coord3D GetBuildPlotCenterOffset(UniverseID stationid);','UniverseID GetSectorControlStation(UniverseID sectorid);',
  'int64_t GetBuildPlotPayment(UniverseID stationid, bool* positionchanged);','UIPosRot GetObjectPositionInSector(UniverseID objectid);',
  'int64_t GetBuildPlotPrice(UniverseID sectorid, UIPosRot location, float x, float y, float z, const char* factionid);'}
 -- One plot: fully paid (true/false), the part not paid (credits), its name; nil when it is no plot in a faction's space.
@@ -949,6 +994,434 @@ function K.has_all(mask,names)
  return true
 end
 
+-- SellPlayerShip returns void. Reserve the actual hull for this replay tick only,
+-- then consult the world again. These are resolved local IDs, never wire IDs.
+local function sold(S,tick,key)
+ return S.sale_tick==tick and S.sold[key]
+end
+local function note_sale(S,tick,bytes)
+ local ffi=require('ffi')
+ local id=ffi.new('uint64_t[1]')
+ ffi.copy(id,bytes,8)
+ if S.sale_tick~=tick then S.sale_tick=tick;S.sold={} end
+ S.sold[tostring(id[0]):gsub('ULL$','')]=true
+end
+
+-- The two stock Buy licence buttons send a transfer and PayBuildPlotSize.
+-- Recheck the shared plot, its exact geometry and creditor before either act.
+-- The previous payment may not be visible until the next simulated step.
+local function licence_review(S,p,tick,args,target)
+ if p.factions or type(target)~='string' or #target~=32 then return 'plot_changed' end
+ local env,C,ffi=p.env,p.C,require('ffi')
+ local station=ffi.new('uint64_t[1]')
+ local box=ffi.new('float[6]')
+ ffi.copy(station,target,8)
+ ffi.copy(box,target:sub(9),24)
+ local id=station[0]
+ if id==0 then return 'plot_changed' end
+ local key=tostring(id):gsub('ULL$','')
+ if S.licence_tick==tick and S.licences[key] then return 'plot_paid' end
+ -- The UI uses component handles, whereas the C calls below take UniverseID.
+ local owned,sector=env.GetComponentData(env.ConvertStringToLuaID(key),'isplayerowned','sectorid')
+ if not owned or not sector then return 'plot_changed' end
+ local owner=env.GetComponentData(sector,'owner')
+ if not owner or owner=='ownerless' or owner=='xenon' then return 'plot_changed' end
+ local sectorid=env.ConvertIDTo64Bit(sector)
+ local control=C.GetSectorControlStation(sectorid)
+ local recipient=args[2]
+ if type(recipient)=='userdata' then recipient=env.ConvertIDTo64Bit(recipient) end
+ if not control or control==0 or tostring(recipient):gsub('ULL$','')~=tostring(control):gsub('ULL$','') then
+  return 'plot_changed'
+ end
+ local size,offset=C.GetBuildPlotSize(id),C.GetBuildPlotCenterOffset(id)
+ if size.x~=box[0] or size.y~=box[1] or size.z~=box[2] or
+    offset.x~=box[3] or offset.y~=box[4] or offset.z~=box[5] then return 'plot_changed' end
+ local paid=C.GetPaidBuildPlotSize(id)
+ local moved=ffi.new('bool[1]',0)
+ local payment=tonumber(C.GetBuildPlotPayment(id,moved))
+ local cost=tonumber(C.GetBuildPlotPrice(sectorid,C.GetObjectPositionInSector(id),size.x,size.y,size.z,'player'))
+ if not payment or not cost or payment<0 or cost<0 then return 'plot_changed' end
+ if paid.x>=size.x and paid.y>=size.y and paid.z>=size.z and (not moved[0] or payment>=cost) then
+  return 'plot_paid'
+ end
+ local price,balance=tonumber(args[1]),tonumber(env.GetPlayerMoney())
+ if not price or price~=math.max(0,cost-payment) then return 'plot_changed' end
+ if not (balance and price<=balance) then return 'plot_funds' end
+ return nil,key
+end
+
+-- An editor's slider sets a final balance. The map's separate transfer
+-- control sends a relative amount, so only tag these two confirmations.
+local BUDGET='budget1'
+local function budget_scope(name)
+ return name=='StationConfigurationMenu.buttonConfirmMoney' or
+        name=='StationConfigurationMenu.buttonSetMoneyToEstimate'
+end
+local function budget_cents(amount)
+ assert(type(amount)=='number' and amount>=0 and amount*100<2^53)
+ return math.floor(amount*100+0.5)
+end
+local function storage_money(env,component)
+ local key=assert(X4LAN_UI_TRADE.id_text(env,component))
+ local balance,owned=env.GetComponentData(env.ConvertStringToLuaID(key),'money','isplayerowned')
+ assert(owned)
+ return budget_cents(tonumber(balance))
+end
+local function budget_text(cents)
+ return string.format(cents%100==0 and '%.0f' or '%.2f',cents/100)
+end
+
+-- X4 sums the equipment, trade-ins and repairs when the ship editor displays
+-- the cart. Keep the actual split with this upgrade plan, before it is moved
+-- into the shopping list. Neither the aggregate debit nor AddBuildTask6 alone
+-- carries the old hull price. No menu recalculation or second payment.
+local MIXED='refit1'
+local function watch_refit(S,p,m)
+ local original=m.checkEquipment
+ if type(original)~='function' then return end
+ local quotes=setmetatable({},{__mode='k'})
+ local function remember(result,removed,_,added,repairs)
+  local plan=m.upgradeplan
+  if type(plan)~='table' or not m.object or m.object==0 then return end
+  quotes[plan]=nil
+  if m.mode~='upgrade' or m.isplayerowned or m.objectgroup or not result[3] or not result[4] or
+     #repairs~=1 or repairs[1].component~=tostring(m.object) or m.repairdiscounts.totalfactor~=1 then return end
+  local hull=tonumber(repairs[1].price)
+  if not hull or hull<=0 or hull%1~=0 then return end
+  local parts,staff=0,0
+  local function sum(groups,sign)
+   for _,rows in pairs(groups) do
+    for _,row in ipairs(rows) do
+     local value=sign*row.amount*row.price
+     if row.ware==m.crew.ware then staff=staff+value else parts=parts+value end
+    end
+   end
+  end
+  sum(removed,-1)
+  sum(added,1)
+  local round=p.env.RoundTotalTradePrice
+  local equipment=round(parts)+round(staff)
+  if equipment<=0 or round(parts+hull)~=result[1] or round(staff)~=result[2] or
+     hull+equipment~=result[1]+result[2] then return end
+  quotes[plan]={yard=m.container,ship=m.object,hull=hull,equipment=equipment}
+ end
+ m.checkEquipment=function(...)
+  local result=pack(original(...))
+  if not S.applying then pcall(remember,result,...) end
+  return unpack(result,1,result.n)
+ end
+ S.refit_quote=function(total)
+  local list=m.shoppinglist
+  local row=list and #list==1 and list[1]
+  local q=row and quotes[row.upgradeplan]
+  if q and row.hasupgrades and not row.objectgroup and row.amount==1 and q.ship==row.object and
+     q.yard==m.container and row.price+row.crewprice==total and q.hull+q.equipment==total then return q end
+ end
+end
+
+-- Repairing a docked hull uses a payment followed by a station signal. Both
+-- records belong to one purchase. Check X4's current quote for the whole
+-- hull, not the quote another pilot might already have paid on this tick.
+local function repair_review(S,p,tick,slot,args,signal,task)
+ local env,C=p.env,p.C
+ local function decimal(id)
+  if type(id)=='userdata' then id=env.ConvertIDTo64Bit(id) end
+  local key=tostring(id):gsub('ULL$','')
+  if not key:match('^[1-9]%d*$') then error('invalid repair reference') end
+  return key
+ end
+ if signal[2]~=K.REPAIR_SIGNAL or (args and decimal(args[2])~=decimal(signal[1])) then return 'repair_changed' end
+ local key=decimal(signal[3])
+ if sold(S,tick,key) then return 'repair_changed' end
+ if S.repair_tick~=tick then S.repair_tick=tick;S.repaired={} end
+ if S.repaired[key] then return 'repair_pending' end
+ local ship=env.ConvertStringToLuaID(key)
+ local owned,docked,hp=env.GetComponentData(ship,'isplayerowned','isdocked','hullpercent')
+ if not owned or not docked or K.other_ship(p,ship,slot) then return 'repair_changed' end
+ if not args then return nil,key end -- a free repair has no preceding debit
+ local price,balance=tonumber(args[1]),tonumber(env.GetPlayerMoney())
+ if not price or not balance or not (price>=0) then return 'repair_changed' end
+ local plan=signal[4]
+ if type(plan)=='table' and plan[1]==100 and type(plan[2])=='table' and next(plan[2])==nil then
+  if not tonumber(hp) or tonumber(hp)>=100 then return 'repair_done' end
+  pcall(require('ffi').cdef,'int64_t GetRepairPrice(UniverseID componenttorepairid, UniverseID containerid);')
+  local current=C.GetRepairPrice(env.ConvertStringTo64Bit(key),env.ConvertStringTo64Bit(decimal(signal[1])))
+  if args[3]==MIXED then
+   local hull,equipment=args[4],args[5]
+   if type(hull)~='number' or type(equipment)~='number' or hull<=0 or equipment<=0 or price>=2^53 or
+      hull%1~=0 or equipment%1~=0 or hull+equipment~=price or tonumber(current)~=hull or
+      type(task)~='string' or #task~=24 then return 'repair_changed' end
+   local ffi=require('ffi')
+   local fields=ffi.new('uint64_t[3]')
+   ffi.copy(fields,task,24)
+   if decimal(fields[0])~=decimal(signal[1]) or decimal(fields[1])~=key or tonumber(fields[2])~=price then
+    return 'repair_changed'
+   end
+  elseif tonumber(current)~=price then return 'repair_changed' end
+ elseif args[3]==MIXED then return 'repair_changed' end
+ if price>balance then return 'insufficient_funds' end
+ return nil,key
+end
+
+-- At apply, before paying for any hull, the probe is in the shared world.
+-- A passenger can walk onto a different ship while the seller's map is open.
+-- Use the actual player entity of each walking slot, not its last ship, the
+-- local presentation's GetPlayerID or the stand-in figure on the bridge.
+local function passenger_ships(p,seller)
+ if not p.slots or seller<1 or seller>p.slots then return nil end
+ local ships={}
+ for k=1,p.slots do
+  if k~=seller then
+   local walking=p.gate.pilot_foot_walking(k)
+   if walking==1 then
+    local player=p.gate.ui_inventory_player(k)
+    if not player or not player:match('^[1-9]%d*$') then return nil end
+    local room=p.C.GetContextByClass(p.env.ConvertStringTo64Bit(player),'room',false)
+    if not room or room==0 then return nil end
+    local ship=p.C.GetContextByClass(room,'ship',false)
+    if not ship then return nil end
+    if ship~=0 then ships[X4LAN_UI_TRADE.id_text(p.env,ship)]=true end
+   elseif walking~=0 then return nil end
+  end
+ end
+ return ships
+end
+
+-- Refits put an Equip order on an existing ship. Two open configuration
+-- screens can still display the same hull. Check its current orders before
+-- taking the money and remember purchases until X4 exposes the order.
+-- A shared sale must check the same orders before its credit. The gate
+-- passes only the decoded hulls of this one payment, without new builds.
+local function refit_review(S,p,tick,targets,sale,seller)
+ if type(targets)~='string' or #targets==0 or #targets%8~=0 then return 'refit_unavailable' end
+ local ffi=require('ffi')
+ local id=ffi.new('uint64_t[1]')
+ local picked={}
+ local yard,total,aboard=nil,0,nil
+ if sale then
+  local station=sale[2]
+  if type(station)=='number' and not (station>0 and station<2^53 and station%1==0) then return 'sale_price' end
+  local key=X4LAN_UI_TRADE.id_text(p.env,station)
+  if not key or not key:match('^[1-9]%d*$') then return 'sale_price' end
+  yard=p.env.ConvertStringTo64Bit(key)
+  if not yard or yard==0 then return 'sale_price' end
+  local known,ships=pcall(passenger_ships,p,seller)
+  if not known or not ships then return 'sale_location' end
+  aboard=ships
+ end
+ if S.equip_tick~=tick then S.equip_tick=tick;S.equip_charged={} end
+ for i=1,#targets,8 do
+  local key=targets:sub(i,i+7)
+  if picked[key] or S.equip_charged[key] then return 'refit_pending' end
+  ffi.copy(id,key,8)
+  if id[0]==0 then return 'refit_unavailable' end
+  local decimal=tostring(id[0]):gsub('ULL$','')
+  if aboard and aboard[decimal] then return 'sale_passenger' end
+  if sold(S,tick,decimal) then return 'refit_unavailable' end
+  local ship=p.env.ConvertStringToLuaID(decimal)
+  if not p.env.GetComponentData(ship,'isplayerowned') then return 'refit_unavailable' end
+  local n=tonumber(p.C.GetNumOrders(id[0]))
+  if not n or n<0 or n>65535 then return 'refit_unavailable' end
+  if n>0 then
+   local list=ffi.new('Order3[?]',n)
+   if tonumber(p.C.GetOrders3(list,n,id[0]))~=n then return 'refit_unavailable' end
+   for j=0,n-1 do
+    if list[j].orderdef==nil then return 'refit_unavailable' end
+    if ffi.string(list[j].orderdef)=='Equip' then return 'refit_pending' end
+   end
+  end
+  -- The map may still show a price from before the other pilot changed the cargo.
+  -- Sum the current values in the menu's order, with the same yard and no rounding.
+  if sale then
+   local ok,value=pcall(p.env.GetTotalValue,p.env.ConvertStringTo64Bit(decimal),true,yard)
+   if not ok or type(value)~='number' or not (value>0 and value<math.huge) then return 'sale_price' end
+   total=total+value
+  end
+  picked[key]=true
+ end
+ if sale and total~=sale[1] then return 'sale_price' end
+ return nil,picked
+end
+
+-- The stock menu can answer "ok" for a request it actually ignores. Read the
+-- same lists the menu uses (including incoming transfers) at replay time.
+-- IDs and NPC seeds never pass through a Lua number. A reservation lasts for
+-- one tick only, in case the next pilot arrives before X4 updates its list.
+local function start_crew_review(S,tick)
+ local ffi=require('ffi')
+ if not S.crew_api then
+  for _,decl in ipairs({
+   'uint32_t GetNumPeopleAfterOrders(UniverseID controllableid, int32_t numorders);',
+   'uint32_t GetPeopleAfterOrders(NPCInfo* result, uint32_t resultlen, UniverseID controllableid, int32_t numorders);',
+   'uint32_t GetPeopleCapacity(UniverseID controllableid, const char* macroname, bool includepilot);',
+   'bool HasPersonArrived(UniverseID,NPCSeed);',
+   'bool IsPersonTransferScheduled(UniverseID,NPCSeed);',
+   'UniverseID GetInstantiatedPerson(NPCSeed,UniverseID);'
+  }) do pcall(ffi.cdef,decl) end
+  S.crew_api=true
+ end
+ if S.crew_tick~=tick then
+  S.crew_tick=tick;S.crew_places={};S.captain_posts={};S.assigned_actors={}
+ end
+ return ffi
+end
+
+local function crew_roster(C,ffi,temp,key)
+ ffi.copy(temp,key,8)
+ local id=temp[0]
+ local n=tonumber(C.GetNumPeopleAfterOrders(id,0))
+ local cap=tonumber(C.GetPeopleCapacity(id,'',false))
+ if n>65535 or cap>65535 or n>cap then return nil end
+ local items={}
+ if n>0 then
+  local list=ffi.new('NPCInfo[?]',n)
+  if tonumber(C.GetPeopleAfterOrders(list,n,id,0))~=n then return nil end
+  for i=0,n-1 do
+   temp[0]=list[i].seed
+   local seed=tostring(temp[0])
+   if items[seed] then return nil end
+   items[seed]=true
+  end
+ end
+ return {count=n,cap=cap,items=items}
+end
+
+-- A map may have named an instantiated actor, or a member of the ship's crew.
+-- Keep the source list shared with ordinary exchanges. A successful move can be
+-- visible immediately or after this tick, depending on the ship and the order.
+local function captain_review(S,p,tick,entity,source,person,target)
+ if #entity~=8 or #source~=8 or #person~=8 or #target~=8 then return -3 end
+ local ffi=start_crew_review(S,tick)
+ local temp=ffi.new('uint64_t[1]')
+ local function id(bytes) ffi.copy(temp,bytes,8);return temp[0] end
+ local actor,ship,seed,dest=id(entity),id(source),id(person),id(target)
+ if dest==0 then return -3 end
+ local planned,key
+ if actor==0 then
+  if ship==0 or seed==0 then return -3 end
+  local list=crew_roster(p.C,ffi,temp,source)
+  if not list then return -3 end
+  key=tostring(seed)
+  planned=S.crew_places[source] or list
+  if not list.items[key] or not planned.items[key] or not p.C.HasPersonArrived(ship,seed)
+    or p.C.IsPersonTransferScheduled(ship,seed) then return -1 end
+  actor=p.C.GetInstantiatedPerson(seed,ship)
+ elseif ship~=0 or seed~=0 then return -3 end
+ if actor~=0 and S.assigned_actors[tostring(actor)] then return -1 end
+ if S.captain_posts[target] then return -2 end
+ -- An on-board promotion may deliberately replace the current pilot. A
+ -- transfer from another ship needs the advertised post to still be vacant.
+ if ship~=0 and ship~=dest then
+  local obj=p.env.ConvertStringToLuaID((tostring(dest):gsub('ULL$','')))
+  local pilot=p.env.GetComponentData(obj,'assignedpilot')
+  if pilot and tostring(pilot)~='0' then return -2 end
+ end
+ return 1,function()
+  S.captain_posts[target]=true
+  if actor~=0 then S.assigned_actors[tostring(actor)]=true end
+  if planned then
+   planned.items[key]=nil;planned.count=planned.count-1
+   S.crew_places[source]=planned
+  end
+ end
+end
+
+local function crew_review(S,C,tick,left,right,out1,out2)
+ local ffi=start_crew_review(S,tick)
+ if #left~=8 or #right~=8 or left==right or #out1%8~=0 or #out2%8~=0 then return -3 end
+ local temp=ffi.new('uint64_t[1]')
+ -- X4's ffi.string requires a char pointer even with an explicit length.
+ -- Use the same exact uint64_t text as the menu's roster, on both sides.
+ local function selected(bytes)
+  local seeds={}
+  for i=1,#bytes,8 do
+   ffi.copy(temp,bytes:sub(i,i+7),8)
+   seeds[#seeds+1]=tostring(temp[0])
+  end
+  return seeds
+ end
+ out1,out2=selected(out1),selected(out2)
+ local a,b=crew_roster(C,ffi,temp,left),crew_roster(C,ffi,temp,right)
+ if not a or not b then return -3 end
+ local pa,pb=S.crew_places[left] or a,S.crew_places[right] or b
+ local moved={}
+ local function available(seeds,from,to,planned,other)
+  for _,seed in ipairs(seeds) do
+   if moved[seed] or not from.items[seed] or to.items[seed] or not planned.items[seed] or other.items[seed] then
+    return false
+   end
+   moved[seed]=true
+  end
+  return true
+ end
+ if not available(out1,a,b,pa,pb) or not available(out2,b,a,pb,pa) then return -1 end
+ local delta=#out2-#out1
+ if math.max(a.count,pa.count)+delta>a.cap or math.max(b.count,pb.count)-delta>b.cap then return -2 end
+ -- Commit only after the actual call ran, never after a skipped or rejected call.
+ return 1,function()
+  local function take(seeds,from,to)
+   for _,seed in ipairs(seeds) do
+    from.items[seed]=nil;to.items[seed]=true
+   end
+  end
+  take(out1,pa,pb);take(out2,pb,pa)
+  pa.count=pa.count+delta;pb.count=pb.count-delta
+  S.crew_places[left]=pa;S.crew_places[right]=pb
+ end
+end
+
+-- In a shared company both clients can see the same ownerless ship and X4
+-- will send both marines. Follow the single new pod produced inside the
+-- synchronous ClaimShip call. Never guess which of several pods belongs to
+-- the order. The fallback covers the current tick only. No per-frame scan.
+local function claim_pods(p)
+ local found={}
+ for _,object in ipairs(assert(p.env.GetContainedObjectsByOwner('player'))) do
+  local id=p.env.ConvertIDTo64Bit(object)
+  if p.C.IsComponentClass(id,'ship_xs') then
+   local macro=p.env.GetComponentData(object,'macro')
+   if type(macro)=='string' and macro:find('_boardingpod_',1,true) then found[tostring(id)]=id end
+  end
+ end
+ return found
+end
+local function claim_review(S,p,tick,source,target)
+ if #source~=8 or #target~=8 or source==target then return -3 end
+ local ffi=require('ffi')
+ local temp=ffi.new('uint64_t[1]')
+ local function object(bytes)
+  ffi.copy(temp,bytes,8)
+  if temp[0]==0 then error('missing claim reference') end
+  return p.env.ConvertStringToLuaID((tostring(temp[0]):gsub('ULL$','')))
+ end
+ local pending=S.claims or {}
+ S.claims=pending
+ for key,order in pairs(pending) do
+  if order.tick~=tick and not (order.pod and p.C.IsComponentOperational(order.pod)) then pending[key]=nil end
+ end
+ if pending[target] then return -1 end
+ if not p.env.GetComponentData(object(target),'canbeclaimed') then return -2 end
+ local marines,docked=p.env.GetComponentData(object(source),'hasavailablemarines','isdocked')
+ if not marines or docked then return -2 end
+ local ok,before=pcall(claim_pods,p)
+ return 1,function()
+  local order={tick=tick}
+  pending[target]=order
+  if ok then
+   local valid,after=pcall(claim_pods,p)
+   if valid then
+    for key,pod in pairs(after) do
+     if not before[key] then
+      if order.pod then order.pod=nil;break end
+      order.pod=pod
+     end
+    end
+   end
+  end
+  return order.pod~=nil
+ end
+end
+
 -- Local capture only. The map quotes the rows that have no errors. Bind the credit to exactly those
 -- hulls and their yard before a hook can refuse one or split the selection. These runtime IDs never
 -- enter the network payload. The gate sends the usual portable references in its native records.
@@ -979,24 +1452,277 @@ local function sale_selection(S,env,price,yard)
  assert(#list>=2 and #list<=255)
  -- X4 rejects a uint64_t array in ffi.string even with an explicit size.
  -- Keep all eight bytes, including embedded zeroes, in the local gate's byte order.
- local word=ffi.new('uint64_t[1]')
- local b=ffi.cast('const uint8_t*',word)
  for i,v in ipairs(list) do
-  word[0]=v
+  -- A reused uint64_t slot can yield stale bytes through the uint8_t alias in a LuaJIT trace.
+  local word=ffi.new('uint64_t[1]',v)
+  local b=ffi.cast('const uint8_t*',word)
   list[i]=string.char(b[0],b[1],b[2],b[3],b[4],b[5],b[6],b[7])
  end
  return table.concat(list),station
 end
 
+-- The workbench draws an offer before the click. A second pilot may install a
+-- different mod, or reroll the same recipe while the first menu is still open.
+-- Never compare pointers, labels, padding, or a rounded display percentage.
+local function mod_words(ffi,words)
+ local b,bytes=ffi.cast('const uint8_t*',words),{}
+ for i=0,ffi.sizeof(words)-1 do bytes[i+1]=string.char(b[i]) end
+ return table.concat(bytes)
+end
+local function mod_state(p,ship)
+ local ffi=require('ffi')
+ local mod=ffi.new('UIShipMod2')
+ if not p.C.GetInstalledShipMod2(ship,mod) then return '',nil end
+ -- Quality, all four integer capacities and seven exact floating point stats.
+ local words=ffi.new('uint32_t[12]',mod.Quality,mod.AddedUnitCapacity,mod.AddedMissileCapacity,
+  mod.AddedCountermeasureCapacity,mod.AddedDeployableCapacity)
+ local f=ffi.cast('float*',words)
+ f[5],f[6],f[7],f[8]=mod.MassFactor,mod.DragFactor,mod.MaxHullFactor,mod.RadarRangeFactor
+ f[9],f[10],f[11]=mod.RadarCloakFactor,mod.RegionDamageProtection,mod.HideCargoChance
+ return mod_words(ffi,words),ffi.string(mod.Ware)
+end
+local function weapon_state(p,component)
+ local ffi=require('ffi')
+ local mod=ffi.new('UIWeaponMod')
+ if not p.C.GetInstalledWeaponMod(component,mod) then return '',nil end
+ local words=ffi.new('uint32_t[13]',mod.Quality,mod.AddedAmount)
+ local f=ffi.cast('float*',words)
+ f[2],f[3],f[4],f[5]=mod.DamageFactor,mod.CoolingFactor,mod.ReloadFactor,mod.SpeedFactor
+ f[6],f[7],f[8],f[9]=mod.LifeTimeFactor,mod.MiningFactor,mod.StickTimeFactor,mod.ChargeTimeFactor
+ f[10],f[11],f[12]=mod.BeamLengthFactor,mod.RotationSpeedFactor,mod.SurfaceElementFactor
+ return mod_words(ffi,words),ffi.string(mod.Ware)
+end
+local function shield_state(p,ship)
+ local ffi=require('ffi')
+ local mod=ffi.new('UIShieldMod')
+ if not p.C.GetInstalledShieldMod(ship,ship,'',mod) then return '',nil end
+ local words=ffi.new('uint32_t[4]',mod.Quality)
+ local f=ffi.cast('float*',words)
+ f[1],f[2],f[3]=mod.CapacityFactor,mod.RechargeDelayFactor,mod.RechargeRateFactor
+ return mod_words(ffi,words),ffi.string(mod.Ware)
+end
+local function mod_id(env,id)
+ if type(id)=='number' then assert(id>0 and id<2^53 and id%1==0) end
+ local text=assert(X4LAN_UI_TRADE.id_text(env,id))
+ assert(text~='0' and text:match('^%d+$'))
+ return text,env.ConvertStringToLuaID(text)
+end
+local function watch_mod(S,p,m)
+ local prepare=m.prepareModWares
+ if type(prepare)~='function' then return end
+ local ffi=require('ffi')
+ for _,proto in ipairs({'bool GetInstalledShipMod2(UniverseID,UIShipMod2*);',
+    'size_t GetNumUpgradeSlots(UniverseID,const char*,const char*);',
+    'UniverseID GetUpgradeSlotCurrentComponent(UniverseID,const char*,size_t);',
+    'bool GetInstalledShieldMod(UniverseID,UniverseID,const char*,UIShieldMod*);',
+    'bool CheckGroupedShieldModCompatibility(UniverseID,UniverseID,const char*,const char*);',
+    'bool GetInstalledWeaponMod(UniverseID,UIWeaponMod*);','bool CheckWeaponModCompatibility(UniverseID,const char*);',
+    'bool CanContainerEquipShip(UniverseID,UniverseID);','UniverseID GetTopLevelContainer(UniverseID);',
+    'bool IsComponentOperational(UniverseID);'}) do pcall(ffi.cdef,proto) end
+ -- Only a standalone dismantle uses this callback. The native dismantle
+ -- inside buttonInstallMod already belongs to that installation's offer.
+ local remove=m.buttonDismantleMod
+ if type(remove)=='function' then
+  m.buttonDismantleMod=function(kind,...)
+   if kind~='weapon' and kind~='shield' then return remove(kind,...) end
+   return S.with_scope('ShipConfigurationMenu.buttonDismantleMod',remove,kind,...)
+  end
+ end
+ local function mount(v,index,component)
+  local key,id=mod_id(p.env,component)
+  local state,ware=weapon_state(p,p.env.ConvertIDTo64Bit(id))
+  v.weapons[index]={key=key,id=id,state=state,ware=ware,at=assert(S.tick)}
+ end
+ local function mounts(v,s)
+  for i=1,tonumber(p.C.GetNumUpgradeSlots(s,'','weapon')) do
+   local c=p.C.GetUpgradeSlotCurrentComponent(s,'weapon',i)
+   if c~=0 then mount(v,i,c) end
+  end
+ end
+ local function visible()
+  local ship,id=mod_id(p.env,m.object)
+  local yard,station=mod_id(p.env,m.container)
+  local s=p.env.ConvertIDTo64Bit(id)
+  local state,ware=mod_state(p,s)
+  local v={ship=ship,id=id,yard=yard,station=station,state=state,ware=ware,at=assert(S.tick),weapons={}}
+  -- The ship selector prepares wares before rebuilding its slot list.
+  -- An unavailable weapon query must never block an unrelated chassis edit.
+  pcall(mounts,v,s)
+  return v
+ end
+ m.prepareModWares=function(...)
+  local result=pack(prepare(...))
+  S.mod_visible=nil
+  if m.mode=='modify' then
+   local ok,row=pcall(visible)
+   if ok then S.mod_visible=row end
+  end
+  return unpack(result,1,result.n)
+ end
+ local function main_shield(v,row)
+  assert(row.group=='' and v.ship==mod_id(p.env,row.context) and v.ship==mod_id(p.env,m.object))
+  local state,ware=shield_state(p,p.env.ConvertIDTo64Bit(v.id))
+  v.shield={id=v.id,state=state,ware=ware,at=assert(S.tick)}
+ end
+ -- Redrawing a slot reads its installed roll again, even if the
+ -- inventory did not change. Never refresh a stale view at click time.
+ local display=m.displayModSlot
+ if type(display)=='function' then
+  m.displayModSlot=function(ft,kind,class,index,row,...)
+   local v=S.mod_visible
+   if kind=='weapon' and v and index then
+    v.weapons[index]=nil
+    if row then pcall(mount,v,index,row.component) end
+   elseif kind=='shield' and v and index==1 then
+    v.shield=nil
+    if row then pcall(main_shield,v,row) end
+   end
+   return display(ft,kind,class,index,row,...)
+  end
+ end
+end
+local function mod_offer(S,p,m,remove,kind,component,ware,price,context,group,dismantle)
+ local v=assert(S.mod_visible)
+ local env=p.env
+ assert(m.mode=='modify' and not m.isReadOnly)
+ assert(v.ship==mod_id(env,m.object) and v.yard==mod_id(env,m.container))
+ local entry=not remove and assert(m.modwaresByWare[ware])
+ local key=mod_id(env,component)
+ local view,index=v,nil
+ if kind=='shield' then
+  -- Dismantle takes the context and group in place of the recipe and price.
+  if remove then context,group,ware,price=ware,price,nil,nil end
+  assert(key==v.ship and mod_id(env,context)==key and group=='')
+  local row=m.shieldgroups[1]
+  assert(row.group=='' and mod_id(env,row.context)==key)
+  view,index=assert(v.shield),group
+ elseif kind=='weapon' then
+  for i,row in pairs(v.weapons) do
+   if row.key==key then assert(not index);view,index=row,i end
+  end
+  assert(index and not context and not group and key==mod_id(env,m.slots.weapon[index].component))
+ else assert(kind=='ship' and key==v.ship) end
+ if index then
+  if remove then
+   assert(not ware and not price and not dismantle and view.ware and view.ware~='')
+   -- Nine arguments distinguish this from a truncated installation.
+   local args={v.id,v.station,view.ware,false,view.state,view.at,view.id,index,'remove'}
+   return assert(X4LAN_UI_REPLAY_CORE.encode_call(args,9,p.replay.ctx))
+  end
+  assert(entry.ware==ware and dismantle==(view.ware~=nil))
+  assert((dismantle and entry.normalcraftableamount or entry.craftableamount)>0)
+ end
+ assert(not view.ware or view.ware==ware)
+ assert(env.Helper.modQualities[entry.quality].price==price)
+ local charge=false
+ if not m.isplayerowned then
+  charge=price*m.moddingdiscounts.totalfactor
+  assert(charge>=0 and env.GetPlayerMoney()>=charge)
+ end
+ local args={v.id,v.station,ware,charge,view.state,view.at}
+ if index then args[7],args[8]=view.id,index end
+ return assert(X4LAN_UI_REPLAY_CORE.encode_call(args,#args,p.replay.ctx))
+end
+-- Both the material check and the event must refer to the buyer's inventory.
+-- Leave that player's scope on every return path, including a failed X4 read.
+local function as_crafter(p,slot,fn,...)
+ local gate=p.gate
+ if slot~=1 and (not gate.mpp_scope or not gate.mpp_unscope or gate.mpp_scope(slot)~=1) then return false end
+ local ok,value=pcall(fn,...)
+ if slot~=1 and gate.mpp_unscope(slot)~=1 then gate.ui_replay_fail('mpp_leave');return false end
+ return ok,value
+end
+local function mod_review(S,p,slot,tick,args,n,targetbytes,recipe,payment,mode)
+ local weapon=mode=='weapon' or mode=='weapon_remove'
+ local shield=mode=='shield' or mode=='shield_remove'
+ local remove=mode=='weapon_remove' or mode=='shield_remove'
+ assert(not mode or weapon or shield)
+ if remove then
+  assert(n==9 and args[9]=='remove' and args[4]==false and recipe=='' and payment=='')
+  recipe=args[3]
+ else assert(n==(mode and 8 or 6) and args[3]==recipe) end
+ assert(not p.factions and type(recipe)=='string' and recipe~='')
+ local env,C,ffi=p.env,p.C,require('ffi')
+ local ship,id=mod_id(env,args[1])
+ assert(not sold(S,tick,ship))
+ local yard,station=mod_id(env,args[2])
+ local charge,expected,seen=args[4],args[5],args[6]
+ assert(type(seen)=='number' and seen>=0 and seen%1==0 and seen<=tick)
+ local key,target=ship,id
+ if weapon then key,target=mod_id(env,args[7])
+ elseif shield then
+  assert(mod_id(env,args[7])==ship and args[8]=='')
+  key='shield/'..ship
+ end
+ assert(not S.mod_changes[key] or S.mod_changes[key]<seen)
+ local native=ffi.new('uint64_t[1]')
+ assert(type(targetbytes)=='string' and #targetbytes==8)
+ ffi.copy(native,targetbytes,8)
+ local s,y=env.ConvertIDTo64Bit(id),env.ConvertIDTo64Bit(station)
+ assert(native[0]~=0 and native[0]==env.ConvertIDTo64Bit(target))
+ local owner,docked=env.GetComponentData(id,'owner','isdocked')
+ assert(owner=='player' and docked and C.IsComponentOperational(s))
+ assert(C.GetTopLevelContainer(s)==y and C.CanContainerEquipShip(y,s))
+ local family=shield and 'ShieldMod' or weapon and 'WeaponMod' or 'ShipMod'
+ local actual,ware
+ if weapon then
+  local index=args[8]
+  assert(type(index)=='number' and index%1==0 and index>=1 and index<=tonumber(C.GetNumUpgradeSlots(s,'','weapon')))
+  assert(C.GetUpgradeSlotCurrentComponent(s,'weapon',index)==native[0] and C.IsComponentOperational(native[0]))
+  actual,ware=weapon_state(p,native[0])
+ elseif shield then actual,ware=shield_state(p,s)
+ else actual,ware=mod_state(p,s) end
+ assert(actual==expected and (not ware or ware==recipe))
+ if remove then
+  assert(ware==recipe)
+  return {key=key,family=family}
+ end
+ if weapon then assert(C.CheckWeaponModCompatibility(native[0],recipe))
+ elseif shield then assert(C.CheckGroupedShieldModCompatibility(s,s,'',recipe)) end
+ local kind,quality,parts=env.GetWareData(recipe,'modclass','modquality','resources')
+ assert(kind==(mode or 'ship') and #parts>0)
+ local free,discounts=env.GetComponentData(station,'isplayerowned','moddingdiscounts')
+ if free then
+  assert(payment=='' and charge==false)
+ else
+  assert(free==false and type(charge)=='number' and charge>=0)
+  local pay,count=X4LAN_UI_REPLAY_CORE.decode_call(payment,p.replay.ctx)
+  assert(count==2 and pay[1]==charge and mod_id(env,pay[2])==yard)
+  local factor=1
+  for _,discount in ipairs(discounts) do factor=factor-discount.amount/100 end
+  assert(charge==env.Helper.modQualities[quality].price*factor and charge<=env.GetPlayerMoney())
+ end
+ local ok,enough=as_crafter(p,slot,function()
+  local inventory=env.GetPlayerInventory()
+  local needs={}
+  for _,part in ipairs(parts) do
+   -- The menu permits a reroll of the same installed recipe using its
+   -- recovered primary part. All ordinary ingredients must still be held.
+   if not (ware and env.GetWareData(part.ware,'isprimarymodpart')) then
+    local amount=(needs[part.ware] or 0)+part.amount
+    if amount>tonumber((inventory[part.ware] or {}).amount or 0) then return false end
+    needs[part.ware]=amount
+   end
+  end
+  return true
+ end)
+ assert(ok and enough)
+ return {key=key,id=target,ware=recipe,family=family}
+end
+
 -- p: gate, C (ffi.C), env (the Lua globals), log, mask, replay (the replay core's session: codec context, ops, extras),
--- own_slot, factions (factions mode) or nil, notify(text) or nil, local_mark or nil, script (by absolute tick) or nil,
+-- own_slot, slots (configured player count), factions (factions mode) or nil, notify(text) or nil, local_mark or nil, script (by absolute tick) or nil,
 -- fund {tick, amount} or nil, menus() -> the stock menu tables (Menus).
 function K.session(p)
  local gate,env,log,R=p.gate,p.env,p.log,p.replay
  local build,assets=K.parts(p.mask)
+ if build and assets and not p.factions then
+  pcall(require('ffi').cdef,'UniverseID GetContextByClass(UniverseID,const char*,bool);')
+ end
  local function native_linux() return type(gate.platform)=='function' and gate.platform()=='linux' end
  local core=assert(X4LAN_UI_REPLAY_CORE,'ui build: the replay core first')
  local S={applying=false,captured=0,refused=0,scopes=0,batches=0,wrapped={},guarded={},build=build,assets=assets,plots={},p=p}
+ S.mod_changes={}
  local function on(id) local f=K.LUA_FAMILY[id];return (f=='build' and build) or (f=='assets' and assets) end
  local own_slot=p.own_slot or 1
  -- every line this family puts on the screen is also a row (UI_BUILD_NOTICE): a proof counts them
@@ -1005,10 +1731,10 @@ function K.session(p)
   p.notify=function(text) log('UI_BUILD_NOTICE tick='..tostring(S.tick or '-')..' text='..tostring(text));return shown(text) end
   p.notify_rows=true
  end
- -- what is refused of this player: the row, and one chat line at most a minute (the replay core's S.say)
- local function word(text)
+ -- What is refused of this player: the row, and at most one chat line per kind per minute (the replay core's S.say).
+ local function word(text,kind)
   if p.notify then pcall(p.notify,text) end
-  if R and R.say then R.say(text) end
+  if R and R.say then pcall(R.say,text,kind or 'build_refused') end
  end
  local trade=math.floor(p.mask/K.ORDER_FAMILY.trade)%2==1
  -- The order entries a hire needs, opened in the order block when their calls are all captured.
@@ -1020,7 +1746,8 @@ function K.session(p)
  if not stock then
   stock={}
   local kept=env.X4LAN_UI_REPLAY_STOCK or {}
-  for _,name in ipairs(K.LUA) do stock[name]=kept[name] or env[name] end
+  for id,name in ipairs(K.LUA) do if id~=5 then stock[name]=kept[name] or env[name] end end
+  stock.AddUITriggeredEvent=kept.AddUITriggeredEvent or env.AddUITriggeredEvent
   env.X4LAN_UI_BUILD_STOCK=stock
  end
  S.stock=stock
@@ -1051,12 +1778,12 @@ function K.session(p)
    local at=tick or S.tick or 0
    if sale_notice_at~=at then
     sale_notice_at=at
-    word(why=='other_slot_ship' and K.OTHER_SHIP_REFUSED or K.SALE_INCOMPLETE)
+    word(why=='other_slot_ship' and K.OTHER_SHIP_REFUSED or K.SALE_INCOMPLETE,'sale_refused')
    end
    return
   end
   if p.long and X4LAN_UI_REPLAY_CORE.LENGTH_WHY[tostring(why)] then   -- long transfers: only the memory bounds, with their numbers
-   word(K.LONG_TOO_LARGE)
+   word(K.LONG_TOO_LARGE,X4LAN_UI_REPLAY_CORE.refusal_kind('build',what))
    return
   end
   if R and R.tell_length and X4LAN_UI_REPLAY_CORE.LENGTH_WHY[tostring(why)] then return R.tell_length('build',what) end   -- too large: the line for length
@@ -1064,7 +1791,7 @@ function K.session(p)
    notice_at=tick or 0
    local other=tostring(why)=='other_slot_ship' and K.OTHER_SHIP_REFUSED or nil
    pcall(p.notify,other or 'Multiplayer: '..what..' is not shared for your slot yet - nothing happened.')
-   if R and R.say then R.say(other or 'That could not be sent to the other players: nothing happened.') end
+   if R and R.say then R.say(other or 'That could not be sent to the other players: nothing happened.',X4LAN_UI_REPLAY_CORE.refusal_kind('build',what)) end
   end
  end
  -- A Lua record into this client's open batch (the native half orders it with the claimed calls); inside a construction
@@ -1073,12 +1800,36 @@ function K.session(p)
   local args,selection={...}
   if id==2 and select(3,...)=='sellship' and not native_linux() then
    local valid,bytes,station=pcall(sale_selection,S,env,...)
-   if not valid then return refuse(K.LUA[id],'incomplete_sale',S.tick) end
+   if not valid then
+    return refuse(K.LUA[id],'incomplete_sale',S.tick)
+   end
    -- A plain number would travel as a scalar. Resolve this yard on each client instead.
    if type(args[2])~='userdata' then args[2]=station end
    selection=bytes
   end
-  local hex,why=core.encode_call(args,select('#',...),R.ctx)
+  local n=select('#',...)
+  if id==1 and S.mod_capture then
+   -- The menu can supply a plain number here. The station must be resolved
+   -- on the receiving client, just like the station in the offer.
+   local ok,key,station=pcall(mod_id,env,args[2])
+   if not ok or n~=2 then return refuse(K.LUA[id],'mod_payment',S.tick) end
+   args[2]=station
+  end
+  if (id==1 or id==2) and budget_scope(S.scope) and not p.factions then
+   -- The menu just subtracted the current balance from its target. Keep
+   -- that starting point with the signed transfer, across arbitrary delay.
+   local ok,before=pcall(storage_money,env,args[2])
+   if not ok or n~=2 then return refuse(K.LUA[id],'balance_unavailable',S.tick) end
+   args[3],args[4],n=BUDGET,before,4
+  end
+  if id==1 and n==2 and S.refit_quote and S.scope=='ShipConfigurationMenu.buttonConfirm' then
+   local ok,q=pcall(S.refit_quote,args[1])
+   if ok and q then
+    args[3],args[4],args[5],n=MIXED,q.hull,q.equipment,5
+    log('UI_BUILD_REPAIR_QUOTE tick='..tostring(S.tick)..' hull='..q.hull..' equipment='..q.equipment..' total='..args[1])
+   end
+  end
+  local hex,why=core.encode_call(args,n,R.ctx)
   if not hex then return refuse(K.LUA[id],why) end
   local scope=S.scope and K.CONSTRUCTION[S.scope] and 1 or 0
   local ok,native_why
@@ -1130,14 +1881,42 @@ function K.session(p)
   if S.scope or gate.ui_replay_local()~=1 then return fn(...) end
   local refused=scope_refusal(name)
   if refused then return refuse(name,refused) end
-  S.scope=name;S.scopes=S.scopes+1
   local saved={}
+  local kind=...
+  local dismantle=name=='ShipConfigurationMenu.buttonDismantleMod'
+  local shield=kind=='shield' and select(dismantle and 4 or 6,...)==''
+  local remove=dismantle and (kind=='weapon' or shield)
+  local install=name=='ShipConfigurationMenu.buttonInstallMod' and (kind=='ship' or kind=='weapon' or shield)
+  if (install or remove) and not p.factions and not native_linux() then
+   if not (build and assets and (remove or stock.AddUITriggeredEvent)) then return refuse(name,'mod_scope',S.tick) end
+   local ok,hex=pcall(mod_offer,S,p,S.mod_menu,remove,...)
+   if not ok then
+    log('UI_BUILD_MOD_UNAVAILABLE tick='..tostring(S.tick)..' reason='..tostring(hex))
+    return refuse(name,'mod_offer',S.tick)
+   end
+   -- Start a fresh batch for either a single removal or the existing
+   -- sequence of dismantle, optional payment and install.
+   gate.ui_build_flush()
+   sent()
+   local added,why=gate.ui_build_add(5,hex,0)
+   if added~=1 then return refuse(name,why,S.tick) end
+   S.captured=S.captured+1
+   if install then
+    S.mod_capture=true
+    saved.AddUITriggeredEvent=env.AddUITriggeredEvent
+    env.AddUITriggeredEvent=function(screen,event,...)
+     if screen=='ShipConfigurationMenu' and event=='modinstalled' then return end
+     return saved.AddUITriggeredEvent(screen,event,...)
+    end
+   end
+  end
+  S.scope=name;S.scopes=S.scopes+1
   for id,global in ipairs(K.LUA) do
-   if id~=3 and on(id) and env[global] then saved[global]=env[global];env[global]=capture(id,env[global]) end
+   if id~=3 and id~=5 and on(id) and env[global] then saved[global]=env[global];env[global]=capture(id,env[global]) end
   end
   local results=X4LAN_UI_REPLAY_CORE.held(env,fn,...)   -- a frame of ours stays under it (X4's restricted functions)
   for global,f in pairs(saved) do env[global]=f end
-  S.scope,S.sale_ship=nil,nil
+  S.scope,S.sale_ship,S.mod_capture=nil,nil,nil
   gate.ui_build_flush()
   sent()
   if not results[1] then error(results[2],0) end
@@ -1151,6 +1930,10 @@ function K.session(p)
    if names and not S.wrapped[menu.name] then
     S.wrapped[menu.name]=true
     if build and menu.name=='MapMenu' then S.sale_menu=menu;K.watch_plot_pick(S,p,menu) end
+    if build and not p.factions and not native_linux() and menu.name=='ShipConfigurationMenu' then
+     watch_refit(S,p,menu)
+     if assets then S.mod_menu=menu;watch_mod(S,p,menu) end
+    end
     local count=0
     for _,name in ipairs(names) do
      local orig=menu[name]
@@ -1177,6 +1960,8 @@ function K.session(p)
        local ok,why=pcall(K.confirm_release,S,'close')
        if not ok then log('UI_BUILD_MENU_ERROR tick='..tostring(S.tick or '-')..' confirm why='..tostring(why)) end
       end
+      if S.old_draft and S.old_draft.menu==menu then S.old_draft=nil end
+      if S.station_deferred and S.station_deferred.menu==menu then S.station_deferred=nil end
       return close_orig(...)
      end
     end
@@ -1199,29 +1984,154 @@ function K.session(p)
    end
   end
  end
+ -- The construction editor submits an independent payment to build storage.
+ -- Use the map's debit rule in apply order, even with trade replay disabled.
+ local function storage_balance(slot,name,args)
+  local trade=X4LAN_UI_TRADE
+  local key=trade.id_text(env,args[2])
+  if not p.C.IsComponentClass(env.ConvertStringTo64Bit(key),'buildstorage') then
+   if args[3]==BUDGET then return 'balance_unavailable' end
+   return
+  end
+  if args[3]==BUDGET then
+   local before,amount=args[4],budget_cents(args[1])
+   if type(before)~='number' or before<0 or before>=2^53 or before%1~=0 then return 'balance_unavailable' end
+   local target=before+(name=='TransferMoneyToPlayer' and -amount or amount)
+   if target<0 or target>=2^53 then return 'balance_unavailable' end
+   local current=storage_money(env,args[2])
+   if current==target or current~=before then
+    local why=current==target and 'budget_reached' or 'budget_changed'
+    return why..' storage='..key..' before='..budget_text(before)..' target='..budget_text(target)..' current='..budget_text(current)
+   end
+  end
+  return trade.check_balance(gate,env,slot,name,args,env.GetPlayerMoney)
+ end
  -- A Lua record at its apply: the stock function with the decoded arguments (canonical, every client).
- local function run_lua(id,hex,slot,sale)
+ local function run_lua(id,hex,slot,linked,targets,tick,repair_paid,task,mod_payment,weapon)
   local name=K.LUA[id]
   local args,n=core.decode_call(hex,R.ctx)
+  if id==5 then
+   local label=weapon=='shield_remove' and 'ShieldModRemoval' or weapon=='shield' and 'ShieldModOffer' or
+    weapon=='weapon_remove' and 'WeaponModRemoval' or weapon and 'WeaponModOffer' or 'ShipModOffer'
+   if args then
+    local ok,offer=pcall(mod_review,S,p,slot,tick,args,n,linked,targets,task,weapon)
+    if ok then return true,label,nil,offer end
+    log('UI_BUILD_MOD_CHANGED tick='..tick..' slot='..slot..' reason='..tostring(offer))
+   elseif n=='mismatch' then gate.ui_replay_fail('ui_ref_mismatch')
+   elseif n~='gone' then gate.ui_replay_fail('ui_build_lua_decode') end
+   return false,label..' skipped=mod_changed','mod_changed'
+  end
   if not args then
+   if n=='gone' and id==2 and linked==1 and not p.factions then return false,name..' skipped=sale_price','sale_price' end
    if n=='mismatch' then gate.ui_replay_fail('ui_ref_mismatch') elseif n~='gone' then gate.ui_replay_fail('ui_build_lua_decode') end
    return false,name..' '..tostring(n)
   end
   if not stock[name] then return false,name..' missing' end
+  local budget=(id==1 or id==2) and args[3]==BUDGET
+  if budget then
+   if n~=4 or p.factions or (linked~=0 and not (linked==nil and native_linux())) then
+    return false,name..' skipped=balance_unavailable','balance_unavailable'
+   end
+   n=2 -- only the original amount and account reach X4
+  end
+  local mixed=id==1 and args[3]==MIXED
+  if mixed and (n~=5 or linked~=2 or p.factions) then
+   return false,name..' skipped=repair_changed','repair_changed'
+  end
+  -- The menu checked its shopping list at the click. Another pilot can spend
+  -- that money before the order lands. X4 accepts a partial payment and would
+  -- still credit the full amount to the new task, so check in the payer's
+  -- current faction scope before the first transfer. Only linked wharf orders.
+  local purchased,repair,licence
+  if id==1 and linked==3 then
+   local ok,reason,key=pcall(licence_review,S,p,tick,args,targets)
+   if not ok then
+    log('UI_BUILD_LICENCE_ERROR tick='..tick..' slot='..slot..' why='..tostring(reason))
+    reason='plot_changed'
+   end
+   if reason then return false,name..' skipped='..reason,reason end
+   licence=key
+  end
+  if id==4 and not repair_paid and not p.factions then
+   local ok,reason,key=pcall(repair_review,S,p,tick,slot,nil,args)
+   if not ok then reason='repair_changed' end
+   if reason then return false,name..' skipped='..reason,reason end
+   repair=key
+  end
+  if id==1 and linked==2 then
+   local signal,why=core.decode_call(targets,R.ctx)
+   if not signal then
+    if why=='mismatch' then gate.ui_replay_fail('ui_ref_mismatch') elseif why~='gone' then gate.ui_replay_fail('ui_build_lua_decode') end
+    return false,name..' skipped=repair_changed','repair_changed'
+   end
+   local ok,reason,key=pcall(repair_review,S,p,tick,slot,args,signal,task)
+   if not ok then
+    log('UI_BUILD_REPAIR_ERROR tick='..tick..' slot='..slot..' why='..tostring(reason))
+    reason='repair_changed'
+   end
+   if reason then return false,name..' skipped='..reason,reason end
+   repair=key
+   if mixed then
+    local checked,why,ships=pcall(refit_review,S,p,tick,task:sub(9,16))
+    if not checked then why='refit_unavailable' end
+    if why then return false,name..' skipped='..why,why end
+    purchased,n=ships,2 -- quote fields are private to the replay
+   end
+  end
+  if id==1 and linked==1 then
+   if targets~=nil then
+    local checked,reason,ships=pcall(refit_review,S,p,tick,targets)
+    if not checked then
+     log('UI_BUILD_REFIT_ERROR tick='..tick..' slot='..slot..' why='..tostring(reason))
+     reason='refit_unavailable'
+    end
+    if reason then return false,name..' skipped='..reason,reason end
+    purchased=ships
+   end
+   local ok,balance=pcall(env.GetPlayerMoney)
+   local price=tonumber(args[1])
+   balance=ok and tonumber(balance)
+   if not (balance and price and price>0) then return false,name..' invalid_balance' end
+   if not (price<=balance) then return false,name..' skipped=insufficient_funds',true end
+  end
   -- The gate checks the following native sale records before the stock payment.
   -- Do not pay a quote left alone when the selected ship was refused at capture.
   -- The native Linux gate only replays Lua records. Its four-value step has no
   -- native selection to pair. Windows and Proton must still supply the marker.
-  local lua_only=sale==nil and native_linux()
-  if id==2 and not lua_only and ((args[3]=='sellship')~=(sale==1)) then
-   if slot==own_slot and args[3]=='sellship' then word(K.SALE_REFUSED) end
+  local lua_only=linked==nil and native_linux()
+  if id==2 and not lua_only and ((args[3]=='sellship')~=(linked==1)) then
+   if slot==own_slot and args[3]=='sellship' then word(K.SALE_REFUSED,'sale_refused') end
    return false,name..' skipped=unpaired_sale'
+  end
+  if id==2 and linked==1 and not p.factions then
+   local checked,reason=pcall(refit_review,S,p,tick,targets,args,slot)
+   if not checked then reason='refit_unavailable' end
+   if reason then return false,name..' skipped='..reason,reason end
+  end
+  if budget or (linked==0 and (id==1 or id==2) and not p.factions and p.C.IsComponentClass) then
+   local ok,reason=pcall(storage_balance,slot,name,args)
+   if not ok then reason='balance_unavailable' end
+   if reason then return false,name..' skipped='..reason,reason end
   end
   -- another player's ship is never this slot's to rename: refused at capture, skipped here on every client
   if name=='SetComponentName' and K.other_ship(p,args[1],slot) then return false,name..' skipped=other_slot_ship' end
   local ok,result=pcall(stock[name],unpack(args,1,n))
+  if mod_payment then
+   if not ok or result==false then return false,name..' skipped=payment_refused','mod_payment_refused' end
+   return true,name..'('..tostring(args[1])..','..mod_id(env,args[2])..')'
+  end
+  if mixed and ok and result==false then return false,name..' skipped=payment_refused','repair_changed' end
+  if licence then
+   if not ok or result==false then return false,name..' skipped=plot_refused','plot_refused' end
+   if S.licence_tick~=tick then S.licence_tick=tick;S.licences={} end
+   S.licences[licence]=true
+  end
   -- The stock credit normally returns nothing. An explicit refusal must not release the ships.
-  if ok and id==2 and sale==1 and result==false then return false,name..' skipped=payment_refused' end
+  if ok and id==2 and linked==1 and result==false then return false,name..' skipped=payment_refused' end
+  if ok and repair then S.repaired[repair]=true end
+  if ok and purchased then
+   for ship in pairs(purchased) do S.equip_charged[ship]=true end
+  end
   return ok,ok and name..'('..tostring(args[1])..','..tostring(args[2])..')' or name..' '..tostring(result)
  end
  -- A part at its apply (the replay core's S.apply, every client, slot and call order): the batch runs when whole.
@@ -1244,6 +2154,7 @@ function K.session(p)
    return false,'dropped '..tostring(why)
   end
   if whole==0 then return true,'part' end
+  -- The lab's map sale uses single-part batches. Record the actual received selection even on refusal.
   -- the batch is whole on every client at this step: its data bytes, parts and steps from its first part
   local tail=' bytes='..rx.bytes..' first='..rx.first..' steps='..(tick-rx.first)
   log('UI_BUILD_WHOLE tick='..tick..' slot='..slot..' seq='..tostring(why)..' parts='..rx.parts..tail)
@@ -1254,38 +2165,192 @@ function K.session(p)
   end
   S.applying=true
   local summary,ok,seen=nil,true,{}
-  local sale_notified=false
+  local gone,refused,cancelled=false,false,false
+  local unpaid_signal,paid_signal,dropped,sale_notice
+  local mod
   while true do
-   local kind,a,b,scope,sale=gate.ui_build_step(slot,tick)
+   local kind,a,b,scope,linked,targets,task,weapon=gate.ui_build_step(slot,tick)
+   if kind~='ran' or a~='SellPlayerShip skipped=unpaid' then sale_notice=nil end
+   if kind=='claim' then
+    local checked,decision,commit=pcall(claim_review,S,p,tick,a,b)
+    if not checked then
+     log('UI_BUILD_CLAIM_ERROR tick='..tick..' slot='..slot..' why='..tostring(decision))
+     decision,commit=-3,nil
+    end
+    kind,a=gate.ui_build_step(slot,tick,decision)
+    if kind=='ran' and a=='ClaimShip=1' and commit then
+     local tracked=commit()
+     log('UI_BUILD_CLAIM_SENT tick='..tick..' slot='..slot..' tracked='..tostring(tracked))
+    end
+   elseif kind=='captain' then
+    local ok,review,commit=pcall(captain_review,S,p,tick,a,b,scope,linked)
+    if not ok then
+     log('UI_BUILD_CAPTAIN_ERROR tick='..tick..' slot='..slot..' why='..tostring(review))
+     review,commit=-3,nil
+    end
+    kind,a=gate.ui_build_step(slot,tick,review)
+    if kind=='ran' and a=='AssignHiredActor=ok' and commit then commit() end
+   elseif kind=='crew' then
+    local review,commit=1,nil
+    if not p.factions then
+     local ok
+     ok,review,commit=pcall(crew_review,S,p.C,tick,a,b,scope,linked)
+     if not ok then
+      log('UI_BUILD_CREW_ERROR tick='..tick..' slot='..slot..' why='..tostring(review))
+      review,commit=-3,nil
+     end
+    end
+    kind,a=gate.ui_build_step(slot,tick,review)
+    if kind=='ran' and a=='PerformCrewExchange2=ok' and commit then commit() end
+   end
    if kind=='ran' then
+    if mod and a=='Dismantle'..mod.family then
+     -- Even a roll with identical values invalidates all older views.
+     S.mod_changes[mod.key]=tick
+    elseif mod and tostring(a):match('^Install'..mod.family..'[ =]') then
+     -- The menu used to announce success as a separate unconditional
+     -- replay record. Emit it here only after X4 actually installed it.
+     if a=='Install'..mod.family..'=1' then
+      local ok=as_crafter(p,slot,stock.AddUITriggeredEvent,'ShipConfigurationMenu','modinstalled',{mod.id,mod.ware})
+      if not ok then gate.ui_replay_fail('ui_build_mod_event') end
+      log('UI_BUILD_MOD_EVENT tick='..tick..' slot='..slot..' ware='..mod.ware..' ok='..tostring(ok))
+     end
+     mod=nil
+    end
+    if a=='SellPlayerShip' and b and not p.factions then
+     if type(b)~='string' or #b~=8 then gate.ui_replay_fail('ui_build_sale')
+     else note_sale(S,tick,b) end
+    end
     log('UI_BUILD_APPLIED tick='..tick..' slot='..slot..' what='..tostring(a))
-    -- a cancel whose order left the yard's queue before its step: nothing ran; the acting player is told
-    if slot==own_slot and p.notify and tostring(a):find('CancelConstruction',1,true) and tostring(a):find('skipped=gone',1,true) then
-     word(K.CANCEL_GONE)
-    elseif slot==own_slot and not sale_notified and tostring(a):match('^SellPlayerShip skipped=') then
-     sale_notified=true   -- a refused payment can skip a whole list of ships
-     word(K.SALE_REFUSED)
+    -- A held Confirm has no native base yet. Releasing it now (on landing or close) would
+    -- capture the other pilot's new base for an edit made before that pilot's commit.
+    if S.confirm_held and slot~=own_slot and not p.factions then
+     local task,_,_,id=tostring(a):match(K.PLAN_WHAT)
+     if task=='1' and id==S.confirm_held.station then
+      S.confirm_held=nil
+      dropped=id
+      log('UI_BUILD_CONFIRM_DROPPED tick='..tick..' station='..id..' why=plan_changed slot='..slot)
+     end
+    end
+    -- A second player can still have the row when X4 rejects the same task.
+    -- Keep the actual result and do not infer why X4 answered false.
+    if a=='CancelConstruction=0' then refused=true
+    elseif a=='CancelConstruction=1' then cancelled=true
+    elseif tostring(a):find('CancelConstruction',1,true) and tostring(a):find('skipped=gone',1,true) then gone=true end
+    if not sale_notice and slot==own_slot and p.notify and tostring(a):match('^SellPlayerShip skipped=') then
+     -- One refused payment can skip several ships. The next quote resets this flag.
+     sale_notice=true
+     word(K.SALE_REFUSED,'sale_refused')
+    end
+    if not p.factions and slot==own_slot and p.notify and tostring(a):match('^ClaimShip[ =]') and a~='ClaimShip=1' then
+     local message=a=='ClaimShip skipped=claim_pending' and 'A marine is already on the way.' or
+      'Check the ship and your available marines.'
+     word('Multiplayer: ship claim refused. '..message,'order_refused')
+    end
+    if not p.factions and slot==own_slot and p.notify and tostring(a):match('^AssignHiredActor skipped=') then
+     local message=a=='AssignHiredActor skipped=person_changed' and 'The selected person is no longer available.' or
+      a=='AssignHiredActor skipped=post_changed' and 'The captain post is no longer vacant.' or
+      'Check the current crew and post.'
+     word('Multiplayer: assignment refused. '..message,'crew_refused')
+    end
+    if slot==own_slot and p.notify and tostring(a):match('^PerformCrewExchange2[ =]') and a~='PerformCrewExchange2=ok' then
+     local message=a=='PerformCrewExchange2 skipped=crew_full' and 'The destination has no room.' or
+      a=='PerformCrewExchange2 skipped=crew_changed' and 'The selected crew is no longer available.' or
+      'Check the current crew and capacity.'
+     word('Multiplayer: crew transfer refused. '..message,'crew_refused')
     end
     local plot=tostring(a):match('^ReserveBuildPlot=(%d+)$')   -- the slot's newest plot (every client the same)
     if plot and plot~='0' then S.plots[slot]=plot end
     seen[#seen+1]=tostring(a)
    elseif kind=='lua' then
     -- factions mode, a construction record of slot 2+: its stock call runs in the slot's faction scope (the trade family's)
-    local done,what,opened=false,K.LUA[a]..' scope',nil
+    local done,what,opened,declined=false,K.LUA[a]..' scope',nil,false
     if scope==1 then opened=gate.ui_trade_scope and gate.ui_trade_scope(slot) or -1 end
-    if not opened or opened>=0 then done,what=run_lua(a,b,slot,sale) end
+    local skip=unpaid_signal~=nil
+    if skip then
+     if a~=4 or b~=unpaid_signal then gate.ui_replay_fail('ui_build_repair') end
+     what,unpaid_signal='SignalObject skipped=unpaid',nil
+    elseif not opened or opened>=0 then
+     local offer
+     done,what,declined,offer=run_lua(a,b,slot,linked,targets,tick,paid_signal==b,task,mod and a==1,weapon)
+     if a==5 then mod=offer
+     elseif mod and a==1 and not done then mod=nil end
+    end
+    paid_signal=nil
+    if a==1 and linked==2 then
+     if done then paid_signal=targets else unpaid_signal=targets end
+    end
     if opened and opened>=0 and gate.ui_trade_scope_end then gate.ui_trade_scope_end() end
     gate.ui_build_lua_done(slot,done and 1 or 0)
-    log('UI_BUILD_APPLIED tick='..tick..' slot='..slot..' what='..tostring(what)..(opened==1 and ' scope' or '')..(done and '' or ' result=error'))
+    log('UI_BUILD_APPLIED tick='..tick..' slot='..slot..' what='..tostring(what)..(opened==1 and ' scope' or '')..((done or declined or skip) and '' or ' result=error'))
+    if declined=='sale_price' and slot==own_slot then
+     sale_notice=true
+     word('Multiplayer: ship sale cancelled. Check the current price and try again.','sale_refused')
+    elseif declined and slot==own_slot and p.notify then
+     local message='Multiplayer: ship order refused. The company no longer has enough money.'
+     if a==5 and weapon=='shield_remove' then
+      message='Multiplayer: check the main shield and its current modification. Nothing was dismantled.'
+     elseif a==5 and weapon=='weapon_remove' then
+      message='Multiplayer: check the weapon and its current modification. Nothing was dismantled.'
+     elseif a==5 then
+      message='Multiplayer: ship modification refused. Check the current slot, parts and price. Nothing was dismantled.'
+     elseif declined=='mod_payment_refused' then
+      message='Multiplayer: payment failed after dismantling. Check the modification slot and your inventory.'
+     elseif a==2 and linked==1 then
+      sale_notice=true
+      message=declined=='sale_passenger' and
+       'Multiplayer: ship sale cancelled. Another player is aboard a selected ship.' or
+       declined=='sale_location' and
+       'Multiplayer: ship sale cancelled. Could not check player locations. Try again.' or
+       declined=='refit_pending' and
+       'Multiplayer: a selected ship has a pending equipment order. No ships were sold.' or
+       'Multiplayer: check the selected ships and their orders. No ships were sold.'
+     elseif tostring(declined):match('^budget_reached ') then
+      message='Multiplayer: the construction account already has the requested balance. No money was transferred.'
+     elseif tostring(declined):match('^budget_changed ') then
+      message='Multiplayer: the construction balance changed. Check the new amount and confirm again.'
+     elseif declined=='balance_unavailable' or (linked==0 and a<=2) then
+      message=X4LAN_UI_TRADE.money_refusal(declined)
+     elseif declined=='plot_paid' then
+      message='Multiplayer: this plot is already paid for. No further payment was made.'
+     elseif declined=='plot_changed' then
+      message='Multiplayer: check the plot and its current licence price. No payment was made.'
+     elseif declined=='plot_funds' then
+      message='Multiplayer: the company can no longer afford this plot licence.'
+     elseif declined=='plot_refused' then
+      message='Multiplayer: the licence payment failed. Check the plot and company balance.'
+     elseif declined=='refit_pending' then
+      message='Multiplayer: this ship already has an equipment order. No payment was made.'
+     elseif declined=='refit_unavailable' then
+      message='Multiplayer: a ship is no longer available for refitting. No payment was made.'
+     elseif declined=='repair_pending' then
+      message='Multiplayer: another repair for this ship was already confirmed. No payment was made.'
+     elseif declined=='repair_done' then
+      message='Multiplayer: the hull is already repaired. No payment was made.'
+     elseif declined=='repair_changed' then
+      message='Multiplayer: ship or repair price changed. Check the ship and try again. No payment was made.'
+     end
+     -- notify only records diagnostics. Give the acting pilot one actionable chat
+     -- line through the existing per-kind cooldown, also when a sale was blocked
+     -- before its hull records (which will then say skipped=unpaid).
+     local kind=a==2 and linked==1 and 'sale_refused' or
+      (linked==0 and a<=2) and 'trade_refused' or
+      declined==true and 'purchase_refused' or 'build_refused'
+     word(message,kind)
+    end
     seen[#seen+1]=tostring(what)
    elseif kind=='done' then summary=a;break
    else ok=false;summary='stop '..tostring(a);break end
   end
   S.applying=false
   S.batches=S.batches+1
+  if dropped then word('Multiplayer: another pilot changed this station. Your queued confirmation was cancelled. Reload the plan before confirming again.') end
+  if slot==own_slot and (gone or refused) then
+   word((refused or cancelled) and K.CANCEL_REFUSED or K.CANCEL_GONE)
+  end
   -- each call of the batch to the menus' waits (the replay core's X4LAN_UI_MENUS: a page waiting for its own call)
   if R and R.menus then for _,what in ipairs(seen) do pcall(R.menus.applied,slot,K.OP_PART,true,what,tick) end end
-  local shown,why=pcall(K.applied,S,p,slot,seen)
+  local shown,why=pcall(K.applied,S,p,slot,seen,dropped)
   if not shown then log('UI_BUILD_MENU_ERROR tick='..tick..' slot='..slot..' why='..tostring(why)) end
   return ok,summary
  end
@@ -1313,10 +2378,12 @@ function K.session(p)
  -- The families' part of the probe's frame (the replay core's S.frame, after its own): the receipt joins the pilot receipt.
  function S.frame(tick)
   S.tick=tick
+  -- The stock Cancel confirmation reloads the construction map. A loadout page has
+  -- its own haschanges flag and cannot acknowledge a new station plan.
+  local draft=S.old_draft
+  if draft and not draft.menu.loadoutMode and draft.menu.haschanges==false then S.old_draft=nil end
   if not (R and R.wraps_idle) then wrap_menus() end
   fund(tick)
-  -- an order or another replayed call landed (a builder sent to the station, a builder fired): the open station menu
-  -- shows it a moment later, as it shows its own calls in the stock game
   -- this player's new plot, landed in this frame's apply: selected as its click (K.plot_select)
   local selected,swhy=pcall(K.plot_select,S,p)
   if not selected then log('UI_BUILD_MENU_ERROR tick='..tick..' plot_select why='..tostring(swhy)) end
@@ -1332,10 +2399,19 @@ function K.session(p)
    local ok,settled,why=pcall(K.as_click,p,K.plot_settled,S,p,env.getElapsedTime())
    if not ok or not settled then log('UI_BUILD_MENU_ERROR tick='..tick..' plot why='..tostring(ok and why or settled)) end
   end
+  local pending=S.station_deferred
+  if pending then
+   local m=K.shown_menu(p,'StationConfigurationMenu')
+   if m~=pending.menu or m.container~=pending.container then S.station_deferred=nil
+   elseif not m.haschanges and not m.loadoutMode then
+    -- Give builders_frame the same chance to request an immediate update as after a normal replay.
+    K.station_refresh(S,m,env.getElapsedTime and env.getElapsedTime()+0.2 or 0)
+   end
+  end
   if R and R.applied_world~=S.world_seen then
    S.world_seen=R.applied_world
    local station=K.shown_menu(p,'StationConfigurationMenu')
-   if station and env.getElapsedTime then station.refresh=station.refresh or (env.getElapsedTime()+0.2) end
+   if station and env.getElapsedTime then K.station_refresh(S,station,env.getElapsedTime()+0.2) end
   end
   local read,rwhy=pcall(K.plot_reader,S,p)
   if not read then log('UI_BUILD_MENU_ERROR tick='..tick..' plot_reader why='..tostring(rwhy)) end

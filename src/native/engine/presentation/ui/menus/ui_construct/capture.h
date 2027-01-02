@@ -264,8 +264,11 @@ static unsigned char *uicons_head_out(uibuild_writer *w, uint64_t container) {
     }
     return object;
 }
-/* The confirm's whole sequence into the record; w->why says why when it is refused. */
-static void uicons_plan_out(uibuild_writer *w, uint64_t container, uint64_t holomap) {
+#include "presentation/ui/menus/ui_construct/script_append.h"
+
+/* Capture an open construction map. Only scripts can supply an addition to an otherwise unedited map. */
+static void uicons_map_out(uibuild_writer *w, uint64_t container, uint64_t holomap,
+                           const uicons_addition *extra) {
     if (w->why) {
         return;
     }
@@ -291,8 +294,13 @@ static void uicons_plan_out(uibuild_writer *w, uint64_t container, uint64_t holo
         w->why = "sequence";
         return;
     }
-    if (count > uicons_entries_limit()) {
+    if (count > uicons_entries_limit() || (extra && count == uicons_entries_limit())) {
         w->why = "entries";
+        return;
+    }
+    if (extra && (!count || !planned || uicons_fingerprint(planned) != extra->base ||
+                  uicons_fingerprint(sequence) != extra->base)) {
+        w->why = "append_base";
         return;
     }
     uint32_t bookmark = 0;
@@ -304,7 +312,7 @@ static void uicons_plan_out(uibuild_writer *w, uint64_t container, uint64_t holo
     }
     uicons_varint(w, bookmark);
     uibuild_u8(w, flag);
-    uicons_varint(w, count);
+    uicons_varint(w, count + (extra != NULL));
     uicons_v2_out *s = uicons_v2_start();
     for (size_t i = 0; i < count && !w->why; i++) {
         unsigned char *e = uicons_ptr(entries + i);
@@ -323,6 +331,10 @@ static void uicons_plan_out(uibuild_writer *w, uint64_t container, uint64_t holo
         void *macro = uicons_ptr(e + UICONS_E_MACRO), *conn = uicons_ptr(e + UICONS_E_CONNECTION),
              *pred = uicons_ptr(e + UICONS_E_PRED), *pred_conn = uicons_ptr(e + UICONS_E_PRED_CONNECTION);
         if (!uicons_known_id(planned, x.id)) {
+            if (extra) {
+                w->why = "append_id";
+                return;
+            }
             x.id = 0; /* an entry new to the station: every client draws its ID */
         }
         /* each name must find the same object again (the lookup the apply makes) */
@@ -360,6 +372,13 @@ static void uicons_plan_out(uibuild_writer *w, uint64_t container, uint64_t holo
         x.loadout = loadout ? &l : NULL;
         uicons_entry2_out(w, s, (unsigned)i, &x);
     }
+    if (extra && !w->why) {
+        uicons_entry2_out(w, s, (unsigned)count, &extra->entry);
+    }
+}
+/* A person confirms the whole edited sequence exactly as before. */
+static void uicons_plan_out(uibuild_writer *w, uint64_t container, uint64_t holomap) {
+    uicons_map_out(w, container, holomap, NULL);
 }
 /* A plan from a script's text, native_gate_ui_build_script 'plan':
  * "macro,connection,pred,predconnection,x,y,z;..." with '-' for none and the identity rotation. The same
@@ -370,6 +389,14 @@ static void uicons_spec_out(uibuild_writer *w, uint64_t container, const char *s
     }
     if (!uicons_ready) {
         w->why = "plan_off";
+        return;
+    }
+    if (!strncmp(spec, "append:", 7)) {
+        uicons_addition extra = {0};
+        w->why = uicons_append_read(&extra, container, spec + 7);
+        if (!w->why) {
+            uicons_map_out(w, container, extra.map, &extra);
+        }
         return;
     }
     if (!uicons_head_out(w, container)) {

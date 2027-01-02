@@ -8,7 +8,8 @@ static int uicons_gplan(uibuild_reader *r);
 /* The arguments of one claimed call (the check pass walks them, the run builds them): 1, 0 (skip: *gone), -1
  * stop. */
 static int uibuild_decode(const uibuild_claim *c, uibuild_reader *r, unsigned record,
-                          uint64_t a[UIBUILD_ARGS], uint32_t *float_bits, int *gone) {
+                          uint64_t a[UIBUILD_ARGS], uint32_t *float_bits, int *gone,
+                          unsigned *selected_list) {
     static __attribute__((aligned(16))) unsigned char hidden[64];
     unsigned arrays_seen = 0; /* W/w: the n slots a count was set in */
     for (unsigned i = 0; c->spec[i] && !r->why; i++) {
@@ -39,17 +40,33 @@ static int uibuild_decode(const uibuild_claim *c, uibuild_reader *r, unsigned re
                 a[i] = uibuild_g64(r);
                 break;
             case 'K': {
-                const unsigned byte = uibuild_g8(r), list = byte & ~UIBUILD_TASK_MARKED;
+                const unsigned byte = uibuild_g8(r), observed = byte & UIBUILD_TASK_OBSERVED;
+                const unsigned ranked = byte & UIBUILD_TASK_RANKED;
+                const unsigned list =
+                        byte & ~(UIBUILD_TASK_MARKED | UIBUILD_TASK_OBSERVED | UIBUILD_TASK_RANKED);
                 const uint32_t index = uibuild_g32(r),
                                mark = (byte & UIBUILD_TASK_MARKED) ? uibuild_g32(r) : 0;
-                if (!r->why && (list >= UIBUILD_TASK_LISTS || ((byte & UIBUILD_TASK_MARKED) && !mark))) {
+                const uint64_t source = observed ? uibuild_g64(r) : 0;
+                const unsigned other = ranked ? uibuild_g16(r) : 0;
+                if (!r->why &&
+                    (list >= UIBUILD_TASK_LISTS || ((byte & UIBUILD_TASK_MARKED) && !mark) ||
+                     (ranked && (!observed || !uibuild_task_rank_valid(index) || other > UIBUILD_TASK_MAX)) ||
+                     (observed && (!mark || uibuild_factions || (!ranked && index >= UIBUILD_TASK_MAX))))) {
                     r->why = "task";
                 }
                 if (!r->why && r->run) {
                     /* marked: only a task with its mark, never the place's other task (gone) */
-                    a[i] = !a[0]  ? 0
-                           : mark ? uibuild_task_pick(uirep_component(a[0]), list, index, mark)
-                                  : uibuild_task_at(uirep_component(a[0]), list, index);
+                    if (observed && a[0] && selected_list) {
+                        *selected_list = list;
+                        a[i] = ranked ? uibuild_task_ranked(uirep_component(a[0]), a[0], list, index, mark,
+                                                            source, other)
+                                      : uibuild_task_observed(uirep_component(a[0]), a[0], list, index, mark,
+                                                              source);
+                    } else {
+                        a[i] = !a[0] || observed ? 0
+                               : mark            ? uibuild_task_pick(uirep_component(a[0]), list, index, mark)
+                                                 : uibuild_task_at(uirep_component(a[0]), list, index);
+                    }
                     if (!a[i] && !*gone) {
                         *gone = 1;
                     }
